@@ -429,14 +429,17 @@ int main(int argc, char** argv) {
         char line[128];
         // 瞄准点（红十字）：程序真正送到弹道解算的那个点。
         if (has_aim_px) {
-          {
-            const int cx = static_cast<int>(aim_px_draw.x);
-            const int cy = static_cast<int>(aim_px_draw.y);
-            cv::drawMarker(input->image, cv::Point(cx, cy), cv::Scalar(0, 0, 255),
-                           cv::MARKER_CROSS, 24, 2, cv::LINE_AA);
-            cv::putText(input->image, "AIM", cv::Point(cx + 14, cy - 10),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
-          }
+          // 红色十字 = 枪口轴线（画面中心）；装甲板偏离中心多少，就是当前的提前量。
+          const int ax = static_cast<int>(devices.config.camera_matrix[2]);
+          const int ay = static_cast<int>(devices.config.camera_matrix[5]);
+          cv::drawMarker(input->image, cv::Point(ax, ay), cv::Scalar(0, 0, 255),
+                         cv::MARKER_CROSS, 28, 2, cv::LINE_AA);
+          cv::putText(input->image, "AXIS", cv::Point(ax + 18, ay - 12),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+          // 黄色小圈 = 伺服设定点（含提前量），板应收敛到这里。
+          cv::circle(input->image,
+                     cv::Point(static_cast<int>(aim_px_draw.x), static_cast<int>(aim_px_draw.y)),
+                     6, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
         // 下发给下位机的指令（yaw/pitch 角度、是否开火）。
         {
