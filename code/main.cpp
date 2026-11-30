@@ -183,7 +183,44 @@ int main(int argc, char** argv) {
         const bool is_static = target->velocity.norm() < 0.3;
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
-        if (!latched && solved.control) {
+        // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
+        static double cmd_yaw = 0.0, cmd_pitch = 0.0;
+        static bool has_cmd = false;
+        static double last_dist = 0.0;
+        bool dist_jump = false;
+        {
+          const double d = target->position.norm();
+          if (last_dist > 0.5 && std::abs(d - last_dist) / last_dist > 0.15) dist_jump = true;
+          last_dist = d;
+        }
+        if (solved.control && !dist_jump) {
+          constexpr double kMaxStep = 0.0087;   // 0.5°/帧
+          constexpr double kDeadband = 0.0026;  // 0.15°
+          constexpr double kServoGain = 0.35;
+          const double fx = std::max(1.0, devices.config.camera_matrix[0]);
+          const double fy = std::max(1.0, devices.config.camera_matrix[4]);
+          const double cx0 = devices.config.camera_matrix[2];
+          const double cy_ref = devices.config.camera_matrix[5] + 60.0;  // 命中时板略低于中心
+          // 用“当前云台姿态 + 图像偏差”做伺服：不依赖 PnP 的世界坐标，
+          // 因此不会出现“算出的方位比画面偏十几度”的问题。
+          if (!has_cmd) {
+            cmd_yaw = solved.yaw;
+            cmd_pitch = solved.pitch;
+            has_cmd = true;
+          } else if (!armors.empty()) {
+            const cv::Rect2f box = cv::boundingRect(armors.front().corners);
+            const double cx = box.x + box.width * 0.5;
+            const double cy = box.y + box.height * 0.5;
+            double dy = kServoGain * (cx - cx0) / fx;  // 板在右→yaw 减小（向右转）
+            double dp = kServoGain * (cy - cy_ref) / fy;
+            dy = std::clamp(dy, -kMaxStep, kMaxStep);
+            dp = std::clamp(dp, -kMaxStep, kMaxStep);
+            if (std::abs(dy) > kDeadband) cmd_yaw += dy;
+            if (std::abs(dp) > kDeadband) cmd_pitch += dp;
+          }
+        }
+
+        if (!latched && solved.control && !dist_jump) {
           if (is_static) {
             const double dy = std::abs(solved.yaw - prev_yaw);
             const double dp = std::abs(solved.pitch - prev_pitch);
@@ -203,11 +240,18 @@ int main(int argc, char** argv) {
           command.pitch = latched_pitch;
           if (devices.config.allow_fire) command.shoot = true;
           lost_frames = 0;
-        } else {
+        } else if (solved.control) {
           latched = false;
-          command = solved;
+          command.control = true;
+          command.yaw = cmd_yaw;      // 用限幅后的指令
+          command.pitch = cmd_pitch;
+          if (devices.config.allow_fire) command.shoot = true;
           prev_yaw = solved.yaw;
           prev_pitch = solved.pitch;
+        } else {
+          latched = false;
+          has_cmd = false;
+          command = solved;
         }
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
         if (command.control && devices.config.allow_fire) command.shoot = true;
