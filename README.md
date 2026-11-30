@@ -208,6 +208,14 @@ python tools/train_rune.py       # 能量机关 pose
 - 实车上 `imu_q` 由电控给出，按 `lesson04` 的 `imu_q` 路径即可把目标稳定在 IMU 稳定系，
   这个限制只存在于当前仿真环境。
 
+## ⭐ 目前效果最好的一版（best-20261130）
+
+- Git tag：`best-20261130`（指向 commit `8ac43fe`）
+- 快照源码：`snapshots/best-20261130/`
+- 配置：`static_fixed_aim: false`、`detect_only: false`、`target_yaw_err_gain: 0.28`、`static_pitch_deg: 27.5`
+- 逻辑：yaw 图像伺服（P 0.15，限幅 0.5°/帧，45° 防跑飞）+ pitch 固定 27.5° + 云台转角方位修正
+- 表现：静止靶指令稳定在 `yaw=-90.0 / pitch=27.0`，不再漂移/绕圈；`ctrl=1 shoot=1` 持续开火
+
 ## 第五讲：弹道解算与开火
 
 `code/lesson05_aiming.cpp`
