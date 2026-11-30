@@ -1,5 +1,5 @@
 diff --git a/configs/simulation.yaml b/configs/simulation.yaml
-index ae82170..b0844de 100644
+index ae82170..5fb8310 100644
 --- a/configs/simulation.yaml
 +++ b/configs/simulation.yaml
 @@ -1,6 +1,12 @@
@@ -7,7 +7,7 @@ index ae82170..b0844de 100644
  display: true
 -allow_fire: false
 +# 静止靶固定角模式（保底/标定用）：直接发固定角度，不跑闭环。
-+static_fixed_aim: true
++static_fixed_aim: false
 +static_yaw_deg: -90.0
 +static_pitch_deg: 27.5
 +# 250ms 预测框（调试可视化）
@@ -1080,10 +1080,10 @@ index bb2b357..623d1d2 100644
  }
  }  // namespace training
 diff --git a/src/main.cpp b/src/main.cpp
-index 4a7bf8c..756abb0 100644
+index 4a7bf8c..25ebf53 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -1,13 +1,107 @@
+@@ -1,12 +1,106 @@
  #include "lessons.hpp"
  #include "io_context.hpp"
 +#include "vision_gt.hpp"
@@ -1132,8 +1132,8 @@ index 4a7bf8c..756abb0 100644
 +  std::snprintf(label, sizeof(label), "RUNE %.2f", rune.confidence);
 +  cv::putText(frame, label, cv::Point(polygon[0].x, std::max(14, polygon[0].y - 6)),
 +              cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 235, 255), 1, cv::LINE_AA);
- }
- 
++}
++
 +void drawArmors(cv::Mat& frame, const std::vector<training::Armor>& armors) {
 +  // 只影响显示：检测角点是灯条外沿（P nP 用的物理尺寸），画框时外扩到整块板。
 +  constexpr float kWiden = 1.35F;
@@ -1185,13 +1185,12 @@ index 4a7bf8c..756abb0 100644
 +                cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0, 0, 255), 2,
 +                cv::LINE_AA);
 +  }
-+}
+ }
 +}  // namespace
-+
+ 
  int main(int argc, char** argv) {
    std::signal(SIGINT, on_signal);
-   std::signal(SIGTERM, on_signal);
-@@ -17,21 +111,208 @@ int main(int argc, char** argv) {
+@@ -17,21 +111,221 @@ int main(int argc, char** argv) {
    training::TrackingState tracking;
    devices.open();
  
@@ -1243,6 +1242,19 @@ index 4a7bf8c..756abb0 100644
 +        command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
 +        command.shoot = devices.config.allow_fire;
 +      } else if (target) {
++        // 瞄准点 = 与蓝框完全一致的预测点：p + v·lead + ½a·lead²，
++        // lead 用真实提前时间（处理延迟 + 飞行时间）。弹道只在这个点上解抬枪角。
++        const double dt1_aim =
++            std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
++        const double dist_aim = target->position.norm();
++        const double tf_aim = input->bullet_speed > 1.0 ? dist_aim / input->bullet_speed : 0.0;
++        const double lead_aim = std::clamp(dt1_aim + tf_aim, 0.02, 0.6);
++        training::Target aim_target = *target;
++        aim_target.position = target->position + target->velocity * lead_aim +
++                              0.5 * target->acceleration * lead_aim * lead_aim;
++        aim_target.velocity.setZero();
++        aim_target.acceleration.setZero();
++
 +        // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
 +        // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
 +        static bool latched = false;
@@ -1252,7 +1264,7 @@ index 4a7bf8c..756abb0 100644
 +        static double prev_yaw = 0.0, prev_pitch = 0.0;
 +
 +        const bool is_static = target->velocity.norm() < 0.3;
-+        const auto solved = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
++        const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 +
 +        if (!latched && solved.control) {
 +          if (is_static) {

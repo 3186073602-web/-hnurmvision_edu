@@ -155,6 +155,19 @@ int main(int argc, char** argv) {
         command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
         command.shoot = devices.config.allow_fire;
       } else if (target) {
+        // 瞄准点 = 与蓝框完全一致的预测点：p + v·lead + ½a·lead²，
+        // lead 用真实提前时间（处理延迟 + 飞行时间）。弹道只在这个点上解抬枪角。
+        const double dt1_aim =
+            std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
+        const double dist_aim = target->position.norm();
+        const double tf_aim = input->bullet_speed > 1.0 ? dist_aim / input->bullet_speed : 0.0;
+        const double lead_aim = std::clamp(dt1_aim + tf_aim, 0.02, 0.6);
+        training::Target aim_target = *target;
+        aim_target.position = target->position + target->velocity * lead_aim +
+                              0.5 * target->acceleration * lead_aim * lead_aim;
+        aim_target.velocity.setZero();
+        aim_target.acceleration.setZero();
+
         // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
         // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
         static bool latched = false;
@@ -164,7 +177,7 @@ int main(int argc, char** argv) {
         static double prev_yaw = 0.0, prev_pitch = 0.0;
 
         const bool is_static = target->velocity.norm() < 0.3;
-        const auto solved = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+        const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         if (!latched && solved.control) {
           if (is_static) {
