@@ -36,6 +36,9 @@ Config load_config(const std::string& path) {
   if (y["search_on_loss"]) c.search_on_loss = y["search_on_loss"].as<bool>();
   if (y["aim_pitch_trim_deg"]) c.aim_pitch_trim_deg = y["aim_pitch_trim_deg"].as<double>();
   if (y["calib_sweep"]) c.calib_sweep = y["calib_sweep"].as<bool>();
+  if (y["static_fixed_aim"]) c.static_fixed_aim = y["static_fixed_aim"].as<bool>();
+  if (y["static_yaw_deg"]) c.static_yaw_deg = y["static_yaw_deg"].as<double>();
+  if (y["static_pitch_deg"]) c.static_pitch_deg = y["static_pitch_deg"].as<double>();
   read_array(y, "camera_matrix", c.camera_matrix);
   read_array(y, "distort_coeffs", c.distort_coeffs);
   read_array(y, "R_camera2gimbal", c.camera_to_gimbal);

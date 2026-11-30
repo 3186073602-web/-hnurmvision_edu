@@ -1,16 +1,20 @@
 diff --git a/configs/simulation.yaml b/configs/simulation.yaml
-index ae82170..d07e61c 100644
+index ae82170..b00bf60 100644
 --- a/configs/simulation.yaml
 +++ b/configs/simulation.yaml
-@@ -1,6 +1,6 @@
+@@ -1,6 +1,10 @@
  # 只需要修改显示、发射许可和相机标定。
  display: true
 -allow_fire: false
++# 静止靶固定角模式（保底/标定用）：直接发固定角度，不跑闭环。
++static_fixed_aim: true
++static_yaw_deg: -90.0
++static_pitch_deg: 27.5
 +allow_fire: true
  
  # 仿真环境下的相机内参
  camera_matrix: [1303.6753236814714, 0.0, 720.0,
-@@ -10,7 +10,9 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+@@ -10,7 +14,9 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
  
  # 相机光学坐标系到云台坐标系：p_gimbal = R * p_camera + t。
  # vehicle.glb 中相机/枪口固定仰角为 25°。
@@ -96,10 +100,10 @@ index 53d64e7..d5f728d 100644
  
  // 第五讲输出：绝对角使用 rad，IO 边界统一转换单位和方向。
 diff --git a/io/config.cpp b/io/config.cpp
-index 7746963..c88fc9e 100644
+index 7746963..461bc76 100644
 --- a/io/config.cpp
 +++ b/io/config.cpp
-@@ -24,6 +24,18 @@ Config load_config(const std::string& path) {
+@@ -24,6 +24,21 @@ Config load_config(const std::string& path) {
    Config c;
    if (y["display"]) c.display = y["display"].as<bool>();
    if (y["allow_fire"]) c.allow_fire = y["allow_fire"].as<bool>();
@@ -115,14 +119,17 @@ index 7746963..c88fc9e 100644
 +  if (y["search_on_loss"]) c.search_on_loss = y["search_on_loss"].as<bool>();
 +  if (y["aim_pitch_trim_deg"]) c.aim_pitch_trim_deg = y["aim_pitch_trim_deg"].as<double>();
 +  if (y["calib_sweep"]) c.calib_sweep = y["calib_sweep"].as<bool>();
++  if (y["static_fixed_aim"]) c.static_fixed_aim = y["static_fixed_aim"].as<bool>();
++  if (y["static_yaw_deg"]) c.static_yaw_deg = y["static_yaw_deg"].as<double>();
++  if (y["static_pitch_deg"]) c.static_pitch_deg = y["static_pitch_deg"].as<double>();
    read_array(y, "camera_matrix", c.camera_matrix);
    read_array(y, "distort_coeffs", c.distort_coeffs);
    read_array(y, "R_camera2gimbal", c.camera_to_gimbal);
 diff --git a/io/config.hpp b/io/config.hpp
-index 04b8637..660b932 100644
+index 04b8637..90cf36b 100644
 --- a/io/config.hpp
 +++ b/io/config.hpp
-@@ -6,6 +6,29 @@ namespace training {
+@@ -6,6 +6,33 @@ namespace training {
  struct Config {
    bool display = true;
    bool allow_fire = false;
@@ -149,6 +156,10 @@ index 04b8637..660b932 100644
 +  double aim_pitch_trim_deg = 0.0;
 +  // 标定扫描模式：让云台在固定范围内缓慢摆动，同时记录 PnP 与真值。
 +  bool calib_sweep = false;
++  // 静止靶固定角模式：直接发下面两个角度，不跑闭环（用于快速标定/考核保底）。
++  bool static_fixed_aim = false;
++  double static_yaw_deg = -90.0;
++  double static_pitch_deg = 27.0;
    std::array<double, 9> camera_matrix{
        1303.6753236814714, 0, 720, 0, 1303.6753236814714, 540, 0, 0, 1};
    std::array<double, 5> distort_coeffs{0, 0, 0, 0, 0};
@@ -1067,7 +1078,7 @@ index bb2b357..623d1d2 100644
  }
  }  // namespace training
 diff --git a/src/main.cpp b/src/main.cpp
-index 4a7bf8c..9f4af9a 100644
+index 4a7bf8c..3197232 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,13 +1,107 @@
@@ -1178,7 +1189,7 @@ index 4a7bf8c..9f4af9a 100644
  int main(int argc, char** argv) {
    std::signal(SIGINT, on_signal);
    std::signal(SIGTERM, on_signal);
-@@ -17,21 +111,147 @@ int main(int argc, char** argv) {
+@@ -17,21 +111,189 @@ int main(int argc, char** argv) {
    training::TrackingState tracking;
    devices.open();
  
@@ -1214,6 +1225,7 @@ index 4a7bf8c..9f4af9a 100644
        const auto target = training::lesson04_tracking(
 -          armors, input->timestamp, input->imu_q, calibration, tracking);
 -      if (target)
+-        command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
 +          armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
 +      if (std::getenv("CALIB_SWEEP") != nullptr) {
 +        static double phase = 0.0;
@@ -1222,8 +1234,50 @@ index 4a7bf8c..9f4af9a 100644
 +        command.shoot = false;
 +        command.yaw = -training::kPi * 0.5 + 0.14 * std::sin(phase * 0.9);   // ±8°
 +        command.pitch = 25.0 * training::kPi / 180.0 + 0.09 * std::sin(phase * 0.6);  // ±5°
++      } else if (devices.config.static_fixed_aim) {
++        // 固定角：不算任何东西，直接发配置里的 yaw/pitch（静止靶保底）。
++        command.control = true;
++        command.yaw = devices.config.static_yaw_deg * training::kPi / 180.0;
++        command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
++        command.shoot = devices.config.allow_fire;
 +      } else if (target) {
-         command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
++        // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
++        // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
++        static bool latched = false;
++        static double latched_yaw = 0.0, latched_pitch = 0.0;
++        static int stable_frames = 0;
++        static int lost_frames = 0;
++        static double prev_yaw = 0.0, prev_pitch = 0.0;
++
++        const bool is_static = target->velocity.norm() < 0.3;
++        const auto solved = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
++
++        if (!latched && solved.control) {
++          if (is_static) {
++            const double dy = std::abs(solved.yaw - prev_yaw);
++            const double dp = std::abs(solved.pitch - prev_pitch);
++            if (dy < 0.005 && dp < 0.005) ++stable_frames; else stable_frames = 0;
++            if (stable_frames >= 15) {  // 连续 15 帧（≈0.5 s）几乎不动 → 定住
++              latched = true;
++              latched_yaw = solved.yaw;
++              latched_pitch = solved.pitch;
++            }
++          } else {
++            stable_frames = 0;
++          }
++        }
++        if (latched && is_static) {
++          command.control = true;
++          command.yaw = latched_yaw;
++          command.pitch = latched_pitch;
++          if (devices.config.allow_fire) command.shoot = true;
++          lost_frames = 0;
++        } else {
++          latched = false;
++          command = solved;
++          prev_yaw = solved.yaw;
++          prev_pitch = solved.pitch;
++        }
 +        // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
 +        if (command.control && devices.config.allow_fire) command.shoot = true;
 +

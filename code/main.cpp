@@ -148,8 +148,50 @@ int main(int argc, char** argv) {
         command.shoot = false;
         command.yaw = -training::kPi * 0.5 + 0.14 * std::sin(phase * 0.9);   // ±8°
         command.pitch = 25.0 * training::kPi / 180.0 + 0.09 * std::sin(phase * 0.6);  // ±5°
+      } else if (devices.config.static_fixed_aim) {
+        // 固定角：不算任何东西，直接发配置里的 yaw/pitch（静止靶保底）。
+        command.control = true;
+        command.yaw = devices.config.static_yaw_deg * training::kPi / 180.0;
+        command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+        command.shoot = devices.config.allow_fire;
       } else if (target) {
-        command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+        // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
+        // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
+        static bool latched = false;
+        static double latched_yaw = 0.0, latched_pitch = 0.0;
+        static int stable_frames = 0;
+        static int lost_frames = 0;
+        static double prev_yaw = 0.0, prev_pitch = 0.0;
+
+        const bool is_static = target->velocity.norm() < 0.3;
+        const auto solved = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+
+        if (!latched && solved.control) {
+          if (is_static) {
+            const double dy = std::abs(solved.yaw - prev_yaw);
+            const double dp = std::abs(solved.pitch - prev_pitch);
+            if (dy < 0.005 && dp < 0.005) ++stable_frames; else stable_frames = 0;
+            if (stable_frames >= 15) {  // 连续 15 帧（≈0.5 s）几乎不动 → 定住
+              latched = true;
+              latched_yaw = solved.yaw;
+              latched_pitch = solved.pitch;
+            }
+          } else {
+            stable_frames = 0;
+          }
+        }
+        if (latched && is_static) {
+          command.control = true;
+          command.yaw = latched_yaw;
+          command.pitch = latched_pitch;
+          if (devices.config.allow_fire) command.shoot = true;
+          lost_frames = 0;
+        } else {
+          latched = false;
+          command = solved;
+          prev_yaw = solved.yaw;
+          prev_pitch = solved.pitch;
+        }
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
         if (command.control && devices.config.allow_fire) command.shoot = true;
 

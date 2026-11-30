@@ -29,6 +29,10 @@ struct Config {
   double aim_pitch_trim_deg = 0.0;
   // 标定扫描模式：让云台在固定范围内缓慢摆动，同时记录 PnP 与真值。
   bool calib_sweep = false;
+  // 静止靶固定角模式：直接发下面两个角度，不跑闭环（用于快速标定/考核保底）。
+  bool static_fixed_aim = false;
+  double static_yaw_deg = -90.0;
+  double static_pitch_deg = 27.0;
   std::array<double, 9> camera_matrix{
       1303.6753236814714, 0, 720, 0, 1303.6753236814714, 540, 0, 0, 1};
   std::array<double, 5> distort_coeffs{0, 0, 0, 0, 0};

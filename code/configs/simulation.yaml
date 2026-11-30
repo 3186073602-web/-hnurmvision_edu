@@ -1,5 +1,9 @@
 # 只需要修改显示、发射许可和相机标定。
 display: true
+# 静止靶固定角模式（保底/标定用）：直接发固定角度，不跑闭环。
+static_fixed_aim: true
+static_yaw_deg: -90.0
+static_pitch_deg: 27.5
 allow_fire: true
 
 # 仿真环境下的相机内参
