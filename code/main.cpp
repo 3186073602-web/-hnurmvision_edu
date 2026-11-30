@@ -464,47 +464,29 @@ int main(int argc, char** argv) {
         predictions.emplace_back(predicted_at_time, predicted);
         last_lead = kPredictAhead;
 
-        // 预测框：直接在图像空间预测，并扣掉镜头自身转动引起的像素流，
-        // 这样云台怎么转，框都不会跟着漂。
+        // 画 250ms 后的预测框（青色，仅 show_prediction 打开时）。
+        // predicted 是相对云台原点的向量，投影前要先加回原点。
         if (devices.config.show_prediction && !armors.empty()) {
-          const cv::Rect2f box = cv::boundingRect(armors.front().corners);
-          const double cx = box.x + box.width * 0.5;
-          const double cy = box.y + box.height * 0.5;
-
-          static double prev_cx = 0.0, prev_cy = 0.0, prev_t = 0.0;
-          static double prev_yaw = 0.0, prev_pitch = 0.0;
-          static bool has_prev = false;
-          const double now_s =
-              std::chrono::duration<double>(input->timestamp.time_since_epoch()).count();
-          const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
-          const double yaw_now = std::atan2(rot(1, 0), rot(0, 0));
-          const double pitch_now = std::asin(std::clamp(-rot(2, 0), -1.0, 1.0));
-
-          double vx_obj = 0.0, vy_obj = 0.0;
-          if (has_prev) {
-            const double dt = std::clamp(now_s - prev_t, 1e-3, 0.2);
-            const double fx = std::max(1.0, devices.config.camera_matrix[0]);
-            const double fy = std::max(1.0, devices.config.camera_matrix[4]);
-            // 画面流 = 目标运动 − 镜头转动；扣掉镜头项后只剩目标自身运动。
-            vx_obj = (cx - prev_cx) / dt + (yaw_now - prev_yaw) / dt * fx;
-            vy_obj = (cy - prev_cy) / dt - (pitch_now - prev_pitch) / dt * fy;
+          if (const auto predicted_px = projectWorld(
+                  predicted + input->gimbal_origin, input->imu_q, input->gimbal_origin,
+                  calibration)) {
+            const cv::Rect2f box = cv::boundingRect(armors.front().corners);
+            const double current_z = target->position.norm();
+            const double predicted_z = predicted.norm();
+            const float scale = predicted_z > 1e-3
+                ? static_cast<float>(current_z / predicted_z) : 1.0F;
+            const cv::Size2f size(box.width * scale, box.height * scale);
+            const cv::Rect2f rect(predicted_px->x - size.width * 0.5F,
+                                  predicted_px->y - size.height * 0.5F,
+                                  size.width, size.height);
+            cv::rectangle(input->image, rect, cv::Scalar(255, 200, 0), 2, cv::LINE_AA);
+            char pred_label[32];
+            std::snprintf(pred_label, sizeof(pred_label), "PRED %dms",
+                          static_cast<int>(last_lead * 1000.0));
+            cv::putText(input->image, pred_label,
+                        cv::Point(static_cast<int>(rect.x), static_cast<int>(rect.y) - 6),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 200, 0), 1, cv::LINE_AA);
           }
-          prev_cx = cx; prev_cy = cy; prev_t = now_s;
-          prev_yaw = yaw_now; prev_pitch = pitch_now; has_prev = true;
-
-          const double lead = std::clamp(last_lead, 0.02, 0.6);
-          const double px = std::clamp(cx + vx_obj * lead, 0.0, input->image.cols - 1.0);
-          const double py = std::clamp(cy + vy_obj * lead, 0.0, input->image.rows - 1.0);
-          const cv::Rect2f rect(static_cast<float>(px - box.width * 0.5),
-                                static_cast<float>(py - box.height * 0.5),
-                                box.width, box.height);
-          cv::rectangle(input->image, rect, cv::Scalar(255, 200, 0), 2, cv::LINE_AA);
-          char pred_label[32];
-          std::snprintf(pred_label, sizeof(pred_label), "PRED %dms",
-                        static_cast<int>(lead * 1000.0));
-          cv::putText(input->image, pred_label,
-                      cv::Point(static_cast<int>(rect.x), static_cast<int>(rect.y) - 6),
-                      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 200, 0), 1, cv::LINE_AA);
         }
 
         // 250ms 后：预测位置与该时刻实际观测到的目标位置比较，误差显示在左下角。
