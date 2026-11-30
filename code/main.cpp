@@ -280,7 +280,10 @@ int main(int argc, char** argv) {
             }
             lead_px_smooth += step;
             const double lead_px = lead_px_smooth;
-            const double cx_set = cx0 + lead_px;
+            // 提前量的方向：目标向左移动时，镜头要往左多转一点，
+            // 当前板应出现在画面偏右处 → 设定点在中心右侧。
+            // 实测黄点落在板后方，说明符号需取反。
+            const double cx_set = cx0 - lead_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
