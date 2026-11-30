@@ -727,10 +727,10 @@ index c9cbbd8..91958c8 100644
  }
  }  // namespace training
 diff --git a/lessons/lesson04_tracking.cpp b/lessons/lesson04_tracking.cpp
-index d0a03a2..8d07957 100644
+index d0a03a2..28cb702 100644
 --- a/lessons/lesson04_tracking.cpp
 +++ b/lessons/lesson04_tracking.cpp
-@@ -1,28 +1,243 @@
+@@ -1,28 +1,257 @@
  #include "lessons.hpp"
  
 +#include <opencv2/calib3d.hpp>
@@ -831,7 +831,7 @@ index d0a03a2..8d07957 100644
 +
 +// 单块装甲板的 PnP：返回相机系下的平移（板中心）。
 +bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
-+                    Eigen::Vector3d& camera_xyz) {
++                    Eigen::Vector3d& camera_xyz, double* frontal = nullptr) {
 +  if (!calibration.valid()) return false;
 +  std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
 +  cv::Vec3d rvec, tvec;
@@ -868,6 +868,13 @@ index d0a03a2..8d07957 100644
 +  if (rmse > 15.0) return false;      // 重投影误差过大，视为坏解
 +
 +  camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
++  if (frontal != nullptr) {
++    // 板法线（相机系）与光轴的夹角余弦：越接近 1 说明这块板越“正对”相机。
++    cv::Matx33d rot;
++    cv::Rodrigues(rvec, rot);
++    const double nz = rot(2, 2);  // 法线 z 分量
++    *frontal = std::abs(nz);
++  }
 +  return true;
 +}
 +
@@ -898,14 +905,19 @@ index d0a03a2..8d07957 100644
 +  double best_score = 0.0;
 +  for (const auto& armor : armors) {
 +    Eigen::Vector3d camera_xyz;
-+    if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
++    double frontal = 0.0;
++    if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
++    // 只考虑“正面朝向相机”的板：侧板在斜视时 PnP 距离会明显偏大，
++    // 拿它去瞄准会越转越偏。
++    if (frontal < 0.70) continue;
 +
 +    const Eigen::Vector3d gimbal_xyz =
 +        calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
 +    const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 +
 +    const double distance = world_xyz.norm();
-+    const double score = tracking ? (world_xyz - state.position).norm() : distance;
++    // 未锁定时选“最正对”的板（frontal 越大越好），锁定后选离上一帧最近的。
++    const double score = tracking ? (world_xyz - state.position).norm() : -frontal;
 +    if (!found || score < best_score) {
 +      found = true;
 +      best_score = score;
@@ -919,14 +931,16 @@ index d0a03a2..8d07957 100644
 +    found = false;
 +    for (const auto& armor : armors) {
 +      Eigen::Vector3d camera_xyz;
-+      if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
++      double frontal = 0.0;
++      if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
++      if (frontal < 0.70) continue;
 +      const Eigen::Vector3d gimbal_xyz =
 +          calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
 +      const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 +      const double distance = world_xyz.norm();
-+      if (!found || distance < best_distance) {
++      if (!found || -frontal < best_distance) {
 +        found = true;
-+        best_distance = distance;
++        best_distance = -frontal;
 +        best_position = world_xyz;
 +        state.last_camera_xyz = camera_xyz;
 +      }
