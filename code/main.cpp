@@ -134,6 +134,8 @@ int main(int argc, char** argv) {
     training::Command command{};
     static Eigen::Vector3d aim_point_draw = Eigen::Vector3d::Zero();
     static bool has_aim_point = false;
+    static cv::Point2f aim_px_draw(0.0F, 0.0F);
+    static bool has_aim_px = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
       const auto runes = training::lesson03_rune_detection(input->image);
@@ -260,6 +262,9 @@ int main(int argc, char** argv) {
             }();
             const double lead_px = std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
             const double cx_set = cx0 + lead_px;
+            aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
+                                      static_cast<float>(cy));
+            has_aim_px = true;
             if (std::getenv("AIM_LOG") != nullptr) {
               static int lg = 0;
               if (++lg % 30 == 0) {
@@ -423,11 +428,10 @@ int main(int argc, char** argv) {
       if (devices.config.display) {
         char line[128];
         // 瞄准点（红十字）：程序真正送到弹道解算的那个点。
-        if (has_aim_point) {
-          if (const auto aim_px = projectWorld(aim_point_draw + input->gimbal_origin,
-                                               input->imu_q, input->gimbal_origin, calibration)) {
-            const int cx = static_cast<int>(aim_px->x);
-            const int cy = static_cast<int>(aim_px->y);
+        if (has_aim_px) {
+          {
+            const int cx = static_cast<int>(aim_px_draw.x);
+            const int cy = static_cast<int>(aim_px_draw.y);
             cv::drawMarker(input->image, cv::Point(cx, cy), cv::Scalar(0, 0, 255),
                            cv::MARKER_CROSS, 24, 2, cv::LINE_AA);
             cv::putText(input->image, "AIM", cv::Point(cx + 14, cy - 10),
