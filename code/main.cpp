@@ -4,6 +4,8 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 #include <deque>
+#include <cmath>
+#include <vector>
 #include <optional>
 #include <csignal>
 #include <algorithm>
@@ -260,8 +262,64 @@ int main(int argc, char** argv) {
             // 需要时用环境变量打开：LEAD_GAIN=1.0
             static const double lead_gain = [] {
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 0.0;
+              return env ? std::atof(env) : 1.0;
             }();
+            // —— 正弦模型预测：往复目标的横向位置可写成
+            //    x(t) = A·cos(ωt) + B·sin(ωt) + C
+            // 用最近 2 s 的“去镜头转动后”的横向像素坐标做最小二乘，
+            // 网格搜索 ω，再外推到命中时刻。端点处模型自然会折返。
+            struct Sample { double t; double x; };
+            static std::deque<Sample> hist;
+            const double fx_now = std::max(1.0, devices.config.camera_matrix[0]);
+            const double tnow = std::chrono::duration<double>(input->timestamp.time_since_epoch()).count();
+            const Eigen::Matrix3d rot_now = input->imu_q.toRotationMatrix();
+            const double yaw_now_p = std::atan2(rot_now(1, 0), rot_now(0, 0));
+            // 用滤波后的横向位置（云台系 y，米）做模型拟合，比像素稳定。
+            hist.push_back({tnow, target->position.y()});
+            while (!hist.empty() && tnow - hist.front().t > 2.0) hist.pop_front();
+
+            double sinus_lead_px = 0.0;
+            if (hist.size() >= 20) {
+              const double t0 = hist.front().t;
+              const int n = static_cast<int>(hist.size());
+              double best_sse = 1e18, best_A = 0, best_B = 0, best_C = 0, best_w = 1.0;
+              for (double w = 0.8; w <= 2.6; w += 0.1) {
+                // 线性最小二乘：[cos(w t), sin(w t), 1]
+                Eigen::Matrix3d m = Eigen::Matrix3d::Zero();
+                Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
+                for (const auto& smp : hist) {
+                  const double tt = smp.t - t0;
+                  const Eigen::Vector3d row(std::cos(w * tt), std::sin(w * tt), 1.0);
+                  m += row * row.transpose();
+                  rhs += row * smp.x;
+                }
+                if (std::abs(m.determinant()) < 1e-9) continue;
+                const Eigen::Vector3d coef = m.ldlt().solve(rhs);
+                double sse = 0.0;
+                for (const auto& smp : hist) {
+                  const double tt = smp.t - t0;
+                  const double fit = coef(0) * std::cos(w * tt) + coef(1) * std::sin(w * tt) + coef(2);
+                  sse += (fit - smp.x) * (fit - smp.x);
+                }
+                if (sse < best_sse) {
+                  best_sse = sse; best_A = coef(0); best_B = coef(1); best_C = coef(2); best_w = w;
+                }
+              }
+              const double tt = (tnow - t0) + lead_s;
+              const double y_pred = best_A * std::cos(best_w * tt) + best_B * std::sin(best_w * tt) + best_C;
+              const double y_now = best_A * std::cos(best_w * (tnow - t0)) +
+                                   best_B * std::sin(best_w * (tnow - t0)) + best_C;
+              const double dist_now = std::max(0.5, target->position.norm());
+              sinus_lead_px = std::clamp(fx_now * (y_pred - y_now) / dist_now, -100.0, 100.0);
+              if (std::getenv("AIM_LOG") != nullptr) {
+                static int sl = 0;
+                if (++sl % 30 == 0) {
+                  std::fprintf(stderr, "[sin] w=%.2f A=%.1f B=%.1f lead_px=%.1f n=%d\n",
+                               best_w, best_A, best_B, sinus_lead_px, n);
+                }
+              }
+            }
+
             // 位移 = v·t + ½a·t²（加速度反向时自动回收），换向后 8 帧内不加提前量。
             double lead_disp = v_lat_smooth * lead_s + 0.5 * a_lat_smooth * lead_s * lead_s;
             if (frames_since_reverse < 8) lead_disp = 0.0;
@@ -269,7 +327,9 @@ int main(int argc, char** argv) {
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             const double lead_px = std::clamp(lead_gain * (lead_disp / dist) * fx,
                                               -80.0, 80.0);
-            const double cx_set = cx0 + lead_px;
+            // 模型预测优先（往复目标），没有足够数据时退回匀速项。
+            const double ff_px = (hist.size() >= 20) ? lead_gain * sinus_lead_px : lead_px;
+            const double cx_set = cx0 + ff_px;
             if (std::getenv("AIM_LOG") != nullptr) {
               static int lg = 0;
               if (++lg % 30 == 0) {
