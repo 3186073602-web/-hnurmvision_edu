@@ -81,7 +81,9 @@ double secondsBetween(TimePoint a, TimePoint b) {
 
 // 单块装甲板的 PnP：返回相机系下的平移（板中心）。
 bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
-                    Eigen::Vector3d& camera_xyz, double* frontal = nullptr) {
+                    Eigen::Vector3d& camera_xyz, double* frontal = nullptr,
+                    std::vector<Eigen::Vector3d>* candidates = nullptr) {
+  if (candidates != nullptr) candidates->clear();
   if (!calibration.valid()) return false;
   std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
   cv::Vec3d rvec, tvec;
@@ -118,6 +120,25 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
   if (rmse > 15.0) return false;      // 重投影误差过大，视为坏解
 
   camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
+  if (candidates != nullptr) {
+    // 平面四点存在两个数学解：把两个都交给上层，用“时间连续性”挑，
+    // 避免解在两者之间来回跳导致静止目标被误判为运动。
+    std::vector<cv::Mat> rvecs, tvecs;
+    try {
+      const auto object_points = armorObjectPoints(armor.large_armor);
+      if (cv::solvePnPGeneric(object_points, image_points, calibration.matrix,
+                              calibration.distortion, rvecs, tvecs, false,
+                              cv::SOLVEPNP_IPPE) > 0) {
+        for (std::size_t i = 0; i < tvecs.size() && candidates->size() < 2; ++i) {
+          const auto& tv = tvecs[i];
+          if (tv.at<double>(2) < 0.2 || tv.at<double>(2) > 30.0) continue;
+          candidates->emplace_back(tv.at<double>(0), tv.at<double>(1), tv.at<double>(2));
+        }
+      }
+    } catch (const cv::Exception&) {
+    }
+    if (candidates->empty()) candidates->push_back(camera_xyz);
+  }
   if (frontal != nullptr) {
     // 板法线（相机系）与光轴的夹角余弦：越接近 1 说明这块板越“正对”相机。
     cv::Matx33d rot;
@@ -153,24 +174,26 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   for (const auto& armor : armors) {
     Eigen::Vector3d camera_xyz;
     double frontal = 0.0;
-    if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
-    // 只考虑“正面朝向相机”的板：侧板在斜视时 PnP 距离会明显偏大，
-    // 拿它去瞄准会越转越偏。
+    std::vector<Eigen::Vector3d> candidates;
+    if (!solveArmorPose(armor, calibration, camera_xyz, &frontal, &candidates)) continue;
+    // 只考虑“正面朝向相机”的板。
     if (frontal < 0.70) continue;
 
-    const Eigen::Vector3d gimbal_xyz =
-        calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
-    const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
-
-    const double distance = world_xyz.norm();
-    // 未锁定时选“最正对”的板（frontal 越大越好），锁定后选离上一帧最近的。
-    const double score = tracking ? (world_xyz - state.position).norm() : -frontal;
-    if (!found || score < best_score) {
-      found = true;
-      best_score = score;
-      best_distance = distance;
-      best_position = world_xyz;
-      state.last_camera_xyz = camera_xyz;
+    for (const auto& cand : candidates) {
+      const Eigen::Vector3d gimbal_xyz =
+          calibration.camera_to_gimbal * cand + calibration.camera_to_gimbal_translation;
+      const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
+      const double distance = world_xyz.norm();
+      // 已锁定时优先选“离上一帧位置最近”的解（消除 PnP 二义性跳变）；
+      // 未锁定时选离相机最近的解。
+      const double score = tracking ? (world_xyz - state.position).norm() : distance;
+      if (!found || score < best_score) {
+        found = true;
+        best_score = score;
+        best_distance = distance;
+        best_position = world_xyz;
+        state.last_camera_xyz = cand;
+      }
     }
   }
   // 跳变超过 0.35 m：认为原板丢失，按“离相机最近”重新捕获。
