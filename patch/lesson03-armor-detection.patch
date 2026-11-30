@@ -1080,7 +1080,7 @@ index bb2b357..623d1d2 100644
  }
  }  // namespace training
 diff --git a/src/main.cpp b/src/main.cpp
-index 4a7bf8c..4eeba52 100644
+index 4a7bf8c..756abb0 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,13 +1,107 @@
@@ -1191,7 +1191,7 @@ index 4a7bf8c..4eeba52 100644
  int main(int argc, char** argv) {
    std::signal(SIGINT, on_signal);
    std::signal(SIGTERM, on_signal);
-@@ -17,21 +111,193 @@ int main(int argc, char** argv) {
+@@ -17,21 +111,208 @@ int main(int argc, char** argv) {
    training::TrackingState tracking;
    devices.open();
  
@@ -1297,13 +1297,21 @@ index 4a7bf8c..4eeba52 100644
 +
 +      // 第四讲可视化：PnP 位姿 vs 仿真真值；预测 250ms 后的位置并统计误差。
 +      static std::deque<std::pair<double, Eigen::Vector3d>> predictions;
++      static double last_lead = 0.25;
 +      static double last_pred_error = 0.0;
 +      static bool has_pred_error = false;
 +      static double last_pose_error = 0.0;
 +      static bool has_pose_error = false;
 +      const double now_sec =
 +          std::chrono::duration<double>(input->timestamp.time_since_epoch()).count();
-+      constexpr double kPredictAhead = 0.25;  // 250 ms
++      // 预测时间 = 真实所需的提前时间：处理延迟 dt1 + 发弹延时 delay + 飞行时间 t_f。
++      // 仿真里 delay = 0；t_f 用距离 / 弹速估算（弹道解算里会再细化）。
++      const double dt1_sec =
++          std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
++      const double distance_now = target ? target->position.norm() : 0.0;
++      const double flight_time =
++          input->bullet_speed > 1.0 ? distance_now / input->bullet_speed : 0.0;
++      const double kPredictAhead = std::clamp(dt1_sec + flight_time, 0.02, 0.6);
 +
 +      if (target) {
 +        // 真值：/tf 中离 PnP 结果最近的装甲板中心（云台系）。
@@ -1319,7 +1327,10 @@ index 4a7bf8c..4eeba52 100644
 +
 +        const Eigen::Vector3d predicted = target->position + target->velocity * kPredictAhead +
 +                                          0.5 * target->acceleration * kPredictAhead * kPredictAhead;
-+        predictions.emplace_back(now_sec, predicted);
++        // 记录预测时对应的“目标时刻”，到点后再比较误差。
++        const double predicted_at_time = now_sec + kPredictAhead;
++        predictions.emplace_back(predicted_at_time, predicted);
++        last_lead = kPredictAhead;
 +
 +        // 画 250ms 后的预测框（青色，仅 show_prediction 打开时）。
 +        // predicted 是相对云台原点的向量，投影前要先加回原点。
@@ -1337,7 +1348,10 @@ index 4a7bf8c..4eeba52 100644
 +                                  predicted_px->y - size.height * 0.5F,
 +                                  size.width, size.height);
 +            cv::rectangle(input->image, rect, cv::Scalar(255, 200, 0), 2, cv::LINE_AA);
-+            cv::putText(input->image, "PRED 250ms",
++            char pred_label[32];
++            std::snprintf(pred_label, sizeof(pred_label), "PRED %dms",
++                          static_cast<int>(last_lead * 1000.0));
++            cv::putText(input->image, pred_label,
 +                        cv::Point(static_cast<int>(rect.x), static_cast<int>(rect.y) - 6),
 +                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 200, 0), 1, cv::LINE_AA);
 +          }
@@ -1345,7 +1359,7 @@ index 4a7bf8c..4eeba52 100644
 +
 +        // 250ms 后：预测位置与该时刻实际观测到的目标位置比较，误差显示在左下角。
 +        while (devices.config.show_prediction && !predictions.empty() &&
-+               now_sec - predictions.front().first >= kPredictAhead) {
++               now_sec >= predictions.front().first) {
 +          const Eigen::Vector3d predicted_at = predictions.front().second;
 +          predictions.pop_front();
 +          last_pred_error = (predicted_at - target->position).norm();
@@ -1368,7 +1382,8 @@ index 4a7bf8c..4eeba52 100644
 +                      0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
 +        }
 +        if (devices.config.show_prediction && has_pred_error) {
-+          std::snprintf(line, sizeof(line), "pred error @250ms: %.1f cm", last_pred_error * 100.0);
++          std::snprintf(line, sizeof(line), "pred error @%dms: %.1f cm",
++                        static_cast<int>(last_lead * 1000.0), last_pred_error * 100.0);
 +          cv::putText(input->image, line, cv::Point(24, input->image.rows - 24),
 +                      cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
 +        }
