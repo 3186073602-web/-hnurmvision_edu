@@ -255,6 +255,10 @@ int main(int argc, char** argv) {
             } else {
               lead_disp = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
             }
+            // 静止判定：横向速度和加速度都很小 → 不做任何提前量，
+            // 避免 PnP 噪声让“静止靶”也一直在预测移动。
+            const bool is_still = std::abs(v_lat) < 0.15 && std::abs(a_lat) < 0.6;
+            if (is_still) lead_disp = 0.0;
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             // 与“匀速+常加速”项做连续混合，避免 v·a 过零时公式硬切换。
             const double lead_disp_lin = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
@@ -269,8 +273,11 @@ int main(int argc, char** argv) {
                 std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
             // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
             static double lead_px_smooth = 0.0;
-            double step = 0.75 * lead_px_raw + 0.25 * lead_px_smooth - lead_px_smooth;
-            step = std::clamp(step, -4.0, 4.0);      // 每帧最多变 4 px
+            const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
+            double step = std::clamp(tau_px - lead_px_smooth, -4.0, 4.0);
+            if (is_still && std::abs(lead_px_smooth) > 1.0) {
+              step = std::clamp(-lead_px_smooth, -12.0, 12.0);  // 静止时快速回零
+            }
             lead_px_smooth += step;
             const double lead_px = lead_px_smooth;
             const double cx_set = cx0 + lead_px;
