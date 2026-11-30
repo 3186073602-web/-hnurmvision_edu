@@ -263,8 +263,10 @@ int main(int argc, char** argv) {
             // 提前量系数：默认 0（先不加提前量，便于测基线 DPS）。
             // 需要时用环境变量打开：LEAD_GAIN=1.0
             static const double lead_gain = [] {
+              // 默认 0：完全不加提前量（纯图像伺服）。
+              // 需要时用 LEAD_GAIN=1.0 打开。
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.0;
+              return env ? std::atof(env) : 0.0;
             }();
             // —— 正弦模型预测：往复目标的横向位置可写成
             //    x(t) = A·cos(ωt) + B·sin(ωt) + C
