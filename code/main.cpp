@@ -235,9 +235,41 @@ int main(int argc, char** argv) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double cx = box.x + box.width * 0.5;
             const double cy = box.y + box.height * 0.5;
-            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx0）时要
-            // 减小 yaw 才能把板拉回中心。
-            double dy = kServoGain * (cx0 - cx) / fx;
+            // 预测前馈：停止距离模型。
+            // 若在提前时间内目标会减速到零，就预测停在停止点，而不是越过它。
+            static double v_lat = 0.0, a_lat = 0.0;
+            const Eigen::Vector3d v_cam = input->imu_q.inverse() * target->velocity;
+            const Eigen::Vector3d a_cam = input->imu_q.inverse() * target->acceleration;
+            v_lat = 0.8 * v_lat + 0.2 * v_cam.y();
+            a_lat = 0.8 * a_lat + 0.2 * a_cam.y();
+            const double dist_now = std::max(0.5, target->position.norm());
+            const double lead_s = std::clamp(
+                std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
+                dist_now / std::max(1.0, input->bullet_speed), 0.02, 0.6);
+            double lead_disp = 0.0;
+            if (v_lat * a_lat < 0.0) {  // 正在减速
+              const double tau = std::min(lead_s, std::abs(v_lat) / std::max(1e-2, std::abs(a_lat)));
+              lead_disp = v_lat * tau + 0.5 * a_lat * tau * tau;
+            } else {
+              lead_disp = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
+            }
+            lead_disp = std::clamp(lead_disp, -0.15, 0.15);
+            static const double lead_gain = [] {
+              const char* env = std::getenv("LEAD_GAIN");
+              return env ? std::atof(env) : 1.0;
+            }();
+            const double lead_px = std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
+            const double cx_set = cx0 + lead_px;
+            if (std::getenv("AIM_LOG") != nullptr) {
+              static int lg = 0;
+              if (++lg % 30 == 0) {
+                std::fprintf(stderr, "[lead] v=%.3f a=%.3f disp=%.3f px=%.1f\n",
+                             v_lat, a_lat, lead_disp, lead_px);
+              }
+            }
+            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
+            // 减小 yaw 才能把板拉到设定点。
+            double dy = kServoGain * (cx_set - cx) / fx;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
