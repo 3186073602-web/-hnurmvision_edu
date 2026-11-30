@@ -1,8 +1,8 @@
 diff --git a/configs/simulation.yaml b/configs/simulation.yaml
-index ae82170..b00bf60 100644
+index ae82170..b0844de 100644
 --- a/configs/simulation.yaml
 +++ b/configs/simulation.yaml
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,12 @@
  # 只需要修改显示、发射许可和相机标定。
  display: true
 -allow_fire: false
@@ -10,11 +10,13 @@ index ae82170..b00bf60 100644
 +static_fixed_aim: true
 +static_yaw_deg: -90.0
 +static_pitch_deg: 27.5
++# 250ms 预测框（调试可视化）
++show_prediction: true
 +allow_fire: true
  
  # 仿真环境下的相机内参
  camera_matrix: [1303.6753236814714, 0.0, 720.0,
-@@ -10,7 +14,9 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+@@ -10,7 +16,9 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
  
  # 相机光学坐标系到云台坐标系：p_gimbal = R * p_camera + t。
  # vehicle.glb 中相机/枪口固定仰角为 25°。
