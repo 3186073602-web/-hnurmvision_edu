@@ -14,6 +14,12 @@ struct Config {
   bool show_diagnostics = false;
   // 独立位姿测量模式：只算 PnP/跟踪，不向云台发任何指令（用于评估位姿稳定性）。
   bool pose_only = false;
+  // 只检测不瞄准：不发任何云台/开火指令，只画目标框（调试用）。
+  bool detect_only = false;
+  // 目标方位随云台 yaw 的漂移修正：rot = -gain × (yaw_now - ref)。
+  // 实测 1.3 cm/度 @2.8 m → 等效旋转约 0.26°/度，可调。
+  double target_yaw_err_gain = 0.0;
+  double target_yaw_ref_deg = -90.0;
   // 装甲板检测的最低置信度（可视化里的 SMALL 0.xx 那个数）。
   double min_armor_confidence = 0.62;
   // 场上出现多个候选框时，只保留置信度最高的一个（对应画面里的 SMALL 数值）。

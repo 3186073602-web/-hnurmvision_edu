@@ -141,9 +141,33 @@ int main(int argc, char** argv) {
         drawArmors(input->image, armors);
         for (const auto& rune : runes) drawRune(input->image, rune);
       }
-      const auto target = training::lesson04_tracking(
+      auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
-      if (std::getenv("CALIB_SWEEP") != nullptr) {
+      // 目标方位随云台 yaw 的漂移修正（实测 POS 误差与云台转角成正比）。
+      std::optional<training::Target> corrected;
+      if (target && devices.config.target_yaw_err_gain != 0.0) {
+        const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+        const double yaw_now = std::atan2(rot(1, 0), rot(0, 0));
+        const double yaw_ref = devices.config.target_yaw_ref_deg * training::kPi / 180.0;
+        double dyaw = yaw_now - yaw_ref;
+        while (dyaw > M_PI) dyaw -= 2 * M_PI;
+        while (dyaw < -M_PI) dyaw += 2 * M_PI;
+        const double angle = -devices.config.target_yaw_err_gain * dyaw;
+        Eigen::Matrix3d rz;
+        rz << std::cos(angle), -std::sin(angle), 0,
+              std::sin(angle),  std::cos(angle), 0,
+              0, 0, 1;
+        training::Target t = *target;
+        t.position = rz * target->position;
+        t.velocity = rz * target->velocity;
+        corrected = t;
+      }
+      if (corrected) target = corrected;
+
+      if (devices.config.detect_only) {
+        // 只检测：不向云台发任何指令，云台保持不动，只画目标框。
+        command = training::Command{};
+      } else if (std::getenv("CALIB_SWEEP") != nullptr) {
         static double phase = 0.0;
         phase += 0.02;
         command.control = true;
