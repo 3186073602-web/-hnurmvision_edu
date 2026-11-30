@@ -195,9 +195,22 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   }
 
   if (!found) {
+    // 短时丢帧：用上一帧速度外推顶住，不立刻清状态。
+    // 否则检测一抖，速度估计就被清零，提前量永远是 0。
+    const double now = std::chrono::duration<double>(timestamp.time_since_epoch()).count();
+    const double gap = state.last_time_sec > 0.0 ? now - state.last_time_sec : 1e9;
+    if (state.valid && gap < 0.15 && ++state.miss_frames <= 8) {
+      Target held;
+      held.position = state.position + state.velocity * gap;
+      held.velocity = state.velocity;
+      held.acceleration = state.acceleration;
+      return held;
+    }
     state.valid = false;
+    state.miss_frames = 0;
     return std::nullopt;
   }
+  state.miss_frames = 0;
 
   // 常加速度卡尔曼：先用上一帧状态预测，再用 PnP 位置更新。
   Eigen::Vector3d position = best_position;

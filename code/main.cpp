@@ -237,7 +237,12 @@ int main(int argc, char** argv) {
             const double cy = box.y + box.height * 0.5;
             // 速度前馈：移动靶要提前一个“飞行时间 + 处理延迟”的角度，
             // 否则伺服中心对准的是“现在的位置”，子弹到的时候目标已经跑了。
-            const Eigen::Vector3d v_cam = input->imu_q.inverse() * target->velocity;
+            // 横向速度做低通，抑制 PnP 噪声/换板带来的速度尖峰。
+            static double v_lat_smooth = 0.0;
+            const Eigen::Vector3d v_cam_raw = input->imu_q.inverse() * target->velocity;
+            v_lat_smooth = 0.88 * v_lat_smooth + 0.12 * v_cam_raw.y();
+            Eigen::Vector3d v_cam = v_cam_raw;
+            v_cam.y() = v_lat_smooth;
             const double dist = std::max(0.5, target->position.norm());
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
@@ -248,7 +253,17 @@ int main(int argc, char** argv) {
               const char* env = std::getenv("LEAD_GAIN");
               return env ? std::atof(env) : 0.0;
             }();
-            const double cx_set = cx0 + lead_gain * (v_cam.y() * lead_s / dist) * fx;
+            const double lead_px = std::clamp(lead_gain * (v_cam.y() * lead_s / dist) * fx,
+                                              -80.0, 80.0);
+            const double cx_set = cx0 + lead_px;
+            if (std::getenv("AIM_LOG") != nullptr) {
+              static int lg = 0;
+              if (++lg % 30 == 0) {
+                std::fprintf(stderr, "[lead] v_cam=(%.3f,%.3f,%.3f) lead=%.3fs offset_px=%.1f\n",
+                             v_cam.x(), v_cam.y(), v_cam.z(), lead_s,
+                             lead_px);
+              }
+            }
             // 比例 + 积分：纯比例跟随匀速目标会留下恒定稳态误差（落后），
             // 积分项负责把这个误差消掉。
             const double err_yaw = (cx_set - cx) / fx;
