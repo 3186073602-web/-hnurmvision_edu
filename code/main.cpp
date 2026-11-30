@@ -141,47 +141,11 @@ int main(int argc, char** argv) {
       }
       const auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
-      if (devices.config.calib_sweep) {
-        // 标定扫描：绕初始方向 ±30°、俯仰 ±17° 缓慢摆动，采集多姿态样本。
-        static double phase = 0.0;
-        phase += 0.02;
-        command.control = true;
-        command.shoot = false;
-        command.yaw = -training::kPi * 0.5 + 0.03 * std::sin(phase * 0.9);
-        command.pitch = 0.17 * std::sin(phase * 0.7) + 25.0 * training::kPi / 180.0;
-      } else if (target) {
+      if (target) {
         command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
-        if (std::getenv("AIM_DEBUG") != nullptr && armors.size() == 1) {
-          const Eigen::Vector3d relative = input->imu_q.inverse() * target->position;
-          if (const auto gt = training::io::nearestArmorInGimbal(relative)) {
-            const Eigen::Vector3d gt_world = input->imu_q * (*gt);
-            const double cmd_yaw = command.yaw * 180.0 / training::kPi;
-            const double gt_yaw = std::atan2(gt_world.y(), gt_world.x()) * 180.0 / training::kPi;
-            const double dx = target->position.x(), dy = target->position.y();
-            const double pnp_yaw = std::atan2(dy, dx) * 180.0 / training::kPi;
-            static int dbg = 0;
-            if (++dbg % 25 == 0) {
-              std::fprintf(stderr, "[aim] cmd=%.1f pnp=%.1f gt=%.1f err=%.1f\n",
-                           cmd_yaw, pnp_yaw, gt_yaw, gt_yaw - cmd_yaw);
-            }
-          }
-        }
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
         if (command.control && devices.config.allow_fire) command.shoot = true;
 
-      }
-
-      if (devices.config.calib_sweep && target && !armors.empty()) {
-        const Eigen::Vector3d relative = input->imu_q.inverse() * target->position;
-        if (const auto gt = training::io::nearestArmorInWorld(relative)) {
-          const Eigen::Quaterniond& q = input->imu_q;
-          std::fprintf(stderr,
-                       "[calib] t=(%.4f,%.4f,%.4f) q=(%.6f,%.6f,%.6f,%.6f) gim=(%.4f,%.4f,%.4f) gt=(%.4f,%.4f,%.4f)\n",
-                       tracking.last_camera_xyz.x(), tracking.last_camera_xyz.y(),
-                       tracking.last_camera_xyz.z(), q.w(), q.x(), q.y(), q.z(),
-                       input->gimbal_origin.x(), input->gimbal_origin.y(),
-                       input->gimbal_origin.z(), gt->x(), gt->y(), gt->z());
-        }
       }
 
       // 第四讲可视化：PnP 位姿 vs 仿真真值；预测 250ms 后的位置并统计误差。
@@ -210,12 +174,9 @@ int main(int argc, char** argv) {
                                           0.5 * target->acceleration * kPredictAhead * kPredictAhead;
         predictions.emplace_back(now_sec, predicted);
 
-        // 画 250ms 后的预测框（青色，仅调试开关打开时）。predicted 是相对云台
-        // 原点的向量，投影前要先加回原点，否则框会被甩到十几米外。
-        if (devices.config.show_prediction && !armors.empty()) {
-          if (const auto predicted_px = projectWorld(
-                  predicted + input->gimbal_origin, input->imu_q, input->gimbal_origin,
-                  calibration)) {
+        // 画 250ms 后的预测框（青色）：预测点投回图像，框按距离缩放。
+        if (!armors.empty()) {
+          if (const auto predicted_px = projectWorld(predicted, input->imu_q, input->gimbal_origin, calibration)) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double current_z = target->position.norm();
             const double predicted_z = predicted.norm();
@@ -255,7 +216,7 @@ int main(int argc, char** argv) {
           cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
                       0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
-        if (devices.config.show_prediction && has_pred_error) {
+        if (has_pred_error) {
           std::snprintf(line, sizeof(line), "pred error @250ms: %.1f cm", last_pred_error * 100.0);
           cv::putText(input->image, line, cv::Point(24, input->image.rows - 24),
                       cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);

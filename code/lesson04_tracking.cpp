@@ -1,7 +1,6 @@
 #include "lessons.hpp"
 
 #include <opencv2/calib3d.hpp>
-#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -140,68 +139,27 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   Eigen::Vector3d best_position = Eigen::Vector3d::Zero();
   double best_distance = 0.0;
 
-  // 已锁定时选“离上一帧位置最近”的板，避免在多块板之间来回跳；
-  // 首次锁定或跳得太远时退回“离相机最近”。
-  const bool tracking = state.valid;
-  double best_score = 0.0;
   for (const auto& armor : armors) {
     Eigen::Vector3d camera_xyz;
     if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
 
+    // 相机系 → 云台系 → 世界系（IMU 稳定系）。
     const Eigen::Vector3d gimbal_xyz =
         calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
     const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 
     const double distance = world_xyz.norm();
-    const double box_width = cv::boundingRect(armor.corners).width;
-    // 未锁定时优先选“最正对相机”的板（框最宽），侧板虽然也可能被检出，
-    // 但打它没有意义，而且会让速度估计乱跳。
-    const double score = tracking ? (world_xyz - state.position).norm() : -box_width;
-    if (!found || score < best_score) {
+    if (!found || distance < best_distance) {
       found = true;
-      best_score = score;
       best_distance = distance;
       best_position = world_xyz;
-      state.last_camera_xyz = camera_xyz;
-    }
-  }
-  if (tracking && found && best_score > 0.35) {
-    // 跳变过大：当作重新捕获，用最近的板。
-    found = false;
-    for (const auto& armor : armors) {
-      Eigen::Vector3d camera_xyz;
-      if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
-      const Eigen::Vector3d gimbal_xyz =
-          calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
-      const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
-      const double distance = world_xyz.norm();
-      if (!found || distance < best_distance) {
-        found = true;
-        best_distance = distance;
-        best_position = world_xyz;
-        state.last_camera_xyz = camera_xyz;
-      }
     }
   }
 
   if (!found) {
-    // 短时丢失：保持滤波状态，用上一帧速度和加速度外推，最多顶 150 ms。
-    // 超过之后才判定目标丢失，避免一帧漏检就把状态清空、云台跟着乱跳。
-    const double now = std::chrono::duration<double>(timestamp.time_since_epoch()).count();
-    const double gap = state.last_time_sec > 0.0 ? now - state.last_time_sec : 1e9;
-    if (state.valid && gap < 0.15 && ++state.miss_frames <= 8) {
-      Target held;
-      held.position = state.position + state.velocity * gap +
-                      0.5 * state.acceleration * gap * gap - world_origin;
-      held.velocity = state.velocity;
-      held.acceleration = state.acceleration;
-      return held;
-    }
     state.valid = false;
-    state.miss_frames = 0;
     return std::nullopt;
   }
-  state.miss_frames = 0;
 
   // 常加速度卡尔曼：先用上一帧状态预测，再用 PnP 位置更新。
   Eigen::Vector3d position = best_position;
