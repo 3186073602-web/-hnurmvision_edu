@@ -333,6 +333,27 @@ int main(int argc, char** argv) {
           cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
                       0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
+        if (target) {
+          // PnP 解出的装甲板世界坐标 + 与仿真真值的对比。
+          const Eigen::Vector3d pos_world = target->position + input->gimbal_origin;
+          std::snprintf(line, sizeof(line), "POS (%.2f, %.2f, %.2f) m",
+                        pos_world.x(), pos_world.y(), pos_world.z());
+          cv::putText(input->image, line, cv::Point(24, 174),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
+
+          const Eigen::Vector3d hint_gimbal = input->imu_q.inverse() * target->position;
+          if (const auto gt = training::io::nearestArmorInGimbal(hint_gimbal)) {
+            const Eigen::Vector3d gt_world = input->imu_q * (*gt) + input->gimbal_origin;
+            const double err = (pos_world - gt_world).norm();
+            std::snprintf(line, sizeof(line), "GT  (%.2f, %.2f, %.2f) m",
+                          gt_world.x(), gt_world.y(), gt_world.z());
+            cv::putText(input->image, line, cv::Point(24, 204),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            std::snprintf(line, sizeof(line), "POS err vs GT: %.1f cm", err * 100.0);
+            cv::putText(input->image, line, cv::Point(24, 234),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+          }
+        }
         if (devices.config.show_prediction && has_pred_error) {
           std::snprintf(line, sizeof(line), "pred error @%dms: %.1f cm",
                         static_cast<int>(last_lead * 1000.0), last_pred_error * 100.0);

@@ -1,5 +1,5 @@
 diff --git a/configs/simulation.yaml b/configs/simulation.yaml
-index ae82170..5fb8310 100644
+index ae82170..b0844de 100644
 --- a/configs/simulation.yaml
 +++ b/configs/simulation.yaml
 @@ -1,6 +1,12 @@
@@ -7,7 +7,7 @@ index ae82170..5fb8310 100644
  display: true
 -allow_fire: false
 +# 静止靶固定角模式（保底/标定用）：直接发固定角度，不跑闭环。
-+static_fixed_aim: false
++static_fixed_aim: true
 +static_yaw_deg: -90.0
 +static_pitch_deg: 27.5
 +# 250ms 预测框（调试可视化）
@@ -1080,7 +1080,7 @@ index bb2b357..623d1d2 100644
  }
  }  // namespace training
 diff --git a/src/main.cpp b/src/main.cpp
-index 4a7bf8c..d3093d6 100644
+index 4a7bf8c..dd5b219 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,12 +1,106 @@
@@ -1190,7 +1190,7 @@ index 4a7bf8c..d3093d6 100644
  
  int main(int argc, char** argv) {
    std::signal(SIGINT, on_signal);
-@@ -17,21 +111,248 @@ int main(int argc, char** argv) {
+@@ -17,21 +111,269 @@ int main(int argc, char** argv) {
    training::TrackingState tracking;
    devices.open();
  
@@ -1419,6 +1419,27 @@ index 4a7bf8c..d3093d6 100644
 +          std::snprintf(line, sizeof(line), "static pose err vs GT: %.1f cm", last_pose_error * 100.0);
 +          cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
 +                      0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
++        }
++        if (target) {
++          // PnP 解出的装甲板世界坐标 + 与仿真真值的对比。
++          const Eigen::Vector3d pos_world = target->position + input->gimbal_origin;
++          std::snprintf(line, sizeof(line), "POS (%.2f, %.2f, %.2f) m",
++                        pos_world.x(), pos_world.y(), pos_world.z());
++          cv::putText(input->image, line, cv::Point(24, 174),
++                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
++
++          const Eigen::Vector3d hint_gimbal = input->imu_q.inverse() * target->position;
++          if (const auto gt = training::io::nearestArmorInGimbal(hint_gimbal)) {
++            const Eigen::Vector3d gt_world = input->imu_q * (*gt) + input->gimbal_origin;
++            const double err = (pos_world - gt_world).norm();
++            std::snprintf(line, sizeof(line), "GT  (%.2f, %.2f, %.2f) m",
++                          gt_world.x(), gt_world.y(), gt_world.z());
++            cv::putText(input->image, line, cv::Point(24, 204),
++                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
++            std::snprintf(line, sizeof(line), "POS err vs GT: %.1f cm", err * 100.0);
++            cv::putText(input->image, line, cv::Point(24, 234),
++                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
++          }
 +        }
 +        if (devices.config.show_prediction && has_pred_error) {
 +          std::snprintf(line, sizeof(line), "pred error @%dms: %.1f cm",
