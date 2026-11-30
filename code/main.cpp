@@ -268,11 +268,12 @@ int main(int argc, char** argv) {
             lead_disp = blend * lead_disp + (1.0 - blend) * lead_disp_lin;
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
+              // 默认 1.25：实测 1.0 时仍略偏后，略加一点。
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.0;
+              return env ? std::atof(env) : 1.25;
             }();
             const double lead_px_raw =
-                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
+                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -100.0, 100.0);
             // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
             static double lead_px_smooth = 0.0;
             const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
