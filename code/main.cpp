@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
         if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
           constexpr double kDeadband = 0.0026;  // 0.15°
-          constexpr double kServoGain = 0.35;
+          constexpr double kServoGain = 0.15;
           const double fx = std::max(1.0, devices.config.camera_matrix[0]);
           const double fy = std::max(1.0, devices.config.camera_matrix[4]);
           const double cx0 = devices.config.camera_matrix[2];
@@ -211,9 +211,9 @@ int main(int argc, char** argv) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double cx = box.x + box.width * 0.5;
             const double cy = box.y + box.height * 0.5;
-            // 注意：仿真的 yaw 正方向与实车 RM 约定相反（仿真正 yaw = 向右）。
-            // 这里按仿真标定：板在右（cx>cx0）→ yaw 增大，云台向右，板回到中心。
-            double dy = kServoGain * (cx - cx0) / fx;
+            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx0）时要
+            // 减小 yaw 才能把板拉回中心。
+            double dy = kServoGain * (cx0 - cx) / fx;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
@@ -223,6 +223,11 @@ int main(int argc, char** argv) {
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
             if (std::abs(dy) > kDeadband) cmd_yaw += dy;
             if (std::abs(dp) > kDeadband) cmd_pitch += dp;
+            // 防跑飞：指令与 PnP 解算方位差超过 45° 时重新同步，避免绕圈。
+            double diff = solved.yaw - cmd_yaw;
+            while (diff > M_PI) diff -= 2 * M_PI;
+            while (diff < -M_PI) diff += 2 * M_PI;
+            if (std::abs(diff) > 0.785) cmd_yaw = solved.yaw;
           }
         }
 
@@ -272,6 +277,19 @@ int main(int argc, char** argv) {
                      tracking.last_camera_xyz.z(), q.w(), q.x(), q.y(), q.z(),
                      input->gimbal_origin.x(), input->gimbal_origin.y(),
                      input->gimbal_origin.z());
+      }
+
+      if (std::getenv("AIM_LOG") != nullptr) {
+        static int aim_log = 0;
+        if (++aim_log % 30 == 0) {
+          std::fprintf(stderr, "[aimlog] cmd_yaw=%.1f cmd_pitch=%.1f ctrl=%d shoot=%d pos=(%.2f,%.2f,%.2f)\n",
+                       command.yaw * 180.0 / training::kPi,
+                       command.pitch * 180.0 / training::kPi,
+                       (int)command.control, (int)command.shoot,
+                       target ? target->position.x() : 0.0,
+                       target ? target->position.y() : 0.0,
+                       target ? target->position.z() : 0.0);
+        }
       }
 
       // 第四讲可视化：PnP 位姿 vs 仿真真值；预测 250ms 后的位置并统计误差。
