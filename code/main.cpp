@@ -220,7 +220,9 @@ int main(int argc, char** argv) {
           last_dist = d;
         }
         if (solved.control && !dist_jump) {
-          constexpr double kMaxStep = 0.0087;   // 0.5°/帧
+          // 云台能力：仿真 1.5 rad/s ≈ 86°/s。限幅到 1.2°/帧（36°/s），
+          // 既留出余量追上 1 m/s 的平移靶，又不会一帧甩太远。
+          constexpr double kMaxStep = 0.021;    // 1.2°/帧
           constexpr double kDeadband = 0.0026;  // 0.15°
           constexpr double kServoGain = 0.15;
           const double fx = std::max(1.0, devices.config.camera_matrix[0]);
