@@ -233,9 +233,12 @@ int main(int argc, char** argv) {
                                           0.5 * target->acceleration * kPredictAhead * kPredictAhead;
         predictions.emplace_back(now_sec, predicted);
 
-        // 画 250ms 后的预测框（青色）：预测点投回图像，框按距离缩放。
-        if (!armors.empty()) {
-          if (const auto predicted_px = projectWorld(predicted, input->imu_q, input->gimbal_origin, calibration)) {
+        // 画 250ms 后的预测框（青色，仅 show_prediction 打开时）。
+        // predicted 是相对云台原点的向量，投影前要先加回原点。
+        if (devices.config.show_prediction && !armors.empty()) {
+          if (const auto predicted_px = projectWorld(
+                  predicted + input->gimbal_origin, input->imu_q, input->gimbal_origin,
+                  calibration)) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double current_z = target->position.norm();
             const double predicted_z = predicted.norm();
@@ -253,7 +256,8 @@ int main(int argc, char** argv) {
         }
 
         // 250ms 后：预测位置与该时刻实际观测到的目标位置比较，误差显示在左下角。
-        while (!predictions.empty() && now_sec - predictions.front().first >= kPredictAhead) {
+        while (devices.config.show_prediction && !predictions.empty() &&
+               now_sec - predictions.front().first >= kPredictAhead) {
           const Eigen::Vector3d predicted_at = predictions.front().second;
           predictions.pop_front();
           last_pred_error = (predicted_at - target->position).norm();
@@ -275,7 +279,7 @@ int main(int argc, char** argv) {
           cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
                       0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
-        if (has_pred_error) {
+        if (devices.config.show_prediction && has_pred_error) {
           std::snprintf(line, sizeof(line), "pred error @250ms: %.1f cm", last_pred_error * 100.0);
           cv::putText(input->image, line, cv::Point(24, input->image.rows - 24),
                       cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
