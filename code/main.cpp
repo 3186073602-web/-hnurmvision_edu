@@ -247,9 +247,16 @@ int main(int argc, char** argv) {
               return env ? std::atof(env) : 1.0;
             }();
             const double cx_set = cx0 + lead_gain * (v_cam.y() * lead_s / dist) * fx;
-            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
-            // 减小 yaw 才能把板拉到设定点。
-            double dy = kServoGain * (cx_set - cx) / fx;
+            // 比例 + 积分：纯比例跟随匀速目标会留下恒定稳态误差（落后），
+            // 积分项负责把这个误差消掉。
+            const double err_yaw = (cx_set - cx) / fx;
+            static double yaw_i = 0.0;
+            static const double ki = [] {
+              const char* env = std::getenv("SERVO_KI");
+              return env ? std::atof(env) : 0.05;
+            }();
+            yaw_i = std::clamp(yaw_i + ki * err_yaw, -0.08, 0.08);  // 抗积分饱和
+            double dy = kServoGain * err_yaw + yaw_i;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
