@@ -16,7 +16,6 @@ struct TrackingState {
   Eigen::Matrix3d covariance[3] = {
       Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
   double last_time_sec = 0.0;
-  double last_distance = 0.0;
-  Eigen::Vector3d last_camera_xyz = Eigen::Vector3d::Zero();  // 标定用：PnP 相机系平移  // m，PnP 距离，用于选板
+  double last_distance = 0.0;  // m，PnP 距离，用于选板
 };
 }  // namespace training

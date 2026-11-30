@@ -54,11 +54,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
   double theta = 0.0;
   bool solvable = false;
   for (int i = 0; i < kMaxIterations; ++i) {
-    // 提前量限幅：速度估计偶尔有尖峰，不限制会把指令甩出十几度。
-    Eigen::Vector3d offset = target.velocity * (dt1 + delay + tf);
-    const double max_lead = 0.25;  // m
-    if (offset.norm() > max_lead) offset *= max_lead / offset.norm();
-    hit = target.position + offset;
+    hit = target.position + target.velocity * (dt1 + delay + tf);
     const double d = std::hypot(hit.x(), hit.y());  // 水平距离，不是直线距离
     const double h = hit.z();
     double new_tf = 0.0;

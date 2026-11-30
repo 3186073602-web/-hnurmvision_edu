@@ -81,7 +81,7 @@ double secondsBetween(TimePoint a, TimePoint b) {
 
 // 单块装甲板的 PnP：返回相机系下的平移（板中心）。
 bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
-                    Eigen::Vector3d& camera_xyz, double* frontal = nullptr) {
+                    Eigen::Vector3d& camera_xyz) {
   if (!calibration.valid()) return false;
   std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
   cv::Vec3d rvec, tvec;
@@ -118,13 +118,6 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
   if (rmse > 15.0) return false;      // 重投影误差过大，视为坏解
 
   camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
-  if (frontal != nullptr) {
-    // 板法线（相机系）与光轴的夹角余弦：越接近 1 说明这块板越“正对”相机。
-    cv::Matx33d rot;
-    cv::Rodrigues(rvec, rot);
-    const double nz = rot(2, 2);  // 法线 z 分量
-    *frontal = std::abs(nz);
-  }
   return true;
 }
 
@@ -146,51 +139,20 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   Eigen::Vector3d best_position = Eigen::Vector3d::Zero();
   double best_distance = 0.0;
 
-  // 锁定后优先选“离上一帧位置最近”的板；否则选离相机最近的。
-  // 正板和侧板相距只有 0.3~0.5 m，按距离选会导致每帧换板、世界坐标跳变。
-  const bool tracking = state.valid;
-  double best_score = 0.0;
   for (const auto& armor : armors) {
     Eigen::Vector3d camera_xyz;
-    double frontal = 0.0;
-    if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
-    // 只考虑“正面朝向相机”的板：侧板在斜视时 PnP 距离会明显偏大，
-    // 拿它去瞄准会越转越偏。
-    if (frontal < 0.70) continue;
+    if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
 
+    // 相机系 → 云台系 → 世界系（IMU 稳定系）。
     const Eigen::Vector3d gimbal_xyz =
         calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
     const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 
     const double distance = world_xyz.norm();
-    // 未锁定时选“最正对”的板（frontal 越大越好），锁定后选离上一帧最近的。
-    const double score = tracking ? (world_xyz - state.position).norm() : -frontal;
-    if (!found || score < best_score) {
+    if (!found || distance < best_distance) {
       found = true;
-      best_score = score;
       best_distance = distance;
       best_position = world_xyz;
-      state.last_camera_xyz = camera_xyz;
-    }
-  }
-  // 跳变超过 0.35 m：认为原板丢失，按“离相机最近”重新捕获。
-  if (tracking && found && best_score > 0.35) {
-    found = false;
-    for (const auto& armor : armors) {
-      Eigen::Vector3d camera_xyz;
-      double frontal = 0.0;
-      if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
-      if (frontal < 0.70) continue;
-      const Eigen::Vector3d gimbal_xyz =
-          calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
-      const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
-      const double distance = world_xyz.norm();
-      if (!found || -frontal < best_distance) {
-        found = true;
-        best_distance = -frontal;
-        best_position = world_xyz;
-        state.last_camera_xyz = camera_xyz;
-      }
     }
   }
 
