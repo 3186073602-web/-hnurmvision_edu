@@ -1,23 +1,16 @@
 diff --git a/configs/simulation.yaml b/configs/simulation.yaml
-index ae82170..77042b3 100644
+index ae82170..d07e61c 100644
 --- a/configs/simulation.yaml
 +++ b/configs/simulation.yaml
-@@ -1,6 +1,13 @@
+@@ -1,6 +1,6 @@
  # 只需要修改显示、发射许可和相机标定。
  display: true
 -allow_fire: false
 +allow_fire: true
-+# 能量机关检测开关：前两项（静止/平移）保持 false，只打装甲板；
-+# 旋转靶若需要再看，改成 true。
-+enable_rune: false
-+# 是否显示 250ms 预测框和预测误差（调试用）
-+show_prediction: false
-+# 独立位姿测量调试：打印帧号/延迟/TF 对齐误差（默认关闭）
-+show_diagnostics: false
  
  # 仿真环境下的相机内参
  camera_matrix: [1303.6753236814714, 0.0, 720.0,
-@@ -10,7 +17,24 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+@@ -10,7 +10,9 @@ distort_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
  
  # 相机光学坐标系到云台坐标系：p_gimbal = R * p_camera + t。
  # vehicle.glb 中相机/枪口固定仰角为 25°。
@@ -29,27 +22,12 @@ index ae82170..77042b3 100644
 -                  0.0, -0.9063077870, 0.4226182617]
 -t_camera2gimbal: [0.0, 0.0, 0.0]
 +                  0.0, -1.0, 0.0]
-+t_camera2gimbal: [0.060, 0.002, 0.196]
-+pose_only: false
-+# 装甲板最低置信度（画面里的 SMALL 0.xx）：低于它的框直接丢弃。
-+min_armor_confidence: 0.62
-+# 场上有多个框时只保留 SMALL 数值最大的那个。
-+keep_best_armor: true
-+# 瞄准：增量式图像伺服（云台不会“追自己”）。
-+aim_servo: true
-+servo_gain: 0.05
-+servo_pitch_bias_deg: 2.6
-+# 丢目标时是否搜索（默认关闭）
-+search_on_loss: false
-+# 绝对角瞄准的 pitch 微调（度），用于补偿安装角/标定误差。
-+aim_pitch_trim_deg: 0.0
-+# 标定扫描：云台在 ±30° 内缓慢摆动并打印 [calib] 日志。
-+calib_sweep: false
++t_camera2gimbal: [0.060, 0.002, 0.158]
 diff --git a/include/lessons.hpp b/include/lessons.hpp
-index 86fa46e..6653bd1 100644
+index 86fa46e..480661b 100644
 --- a/include/lessons.hpp
 +++ b/include/lessons.hpp
-@@ -6,7 +6,18 @@
+@@ -6,7 +6,16 @@
  
  namespace training {
  std::vector<Armor> lesson03_detection(const cv::Mat& image);
@@ -60,8 +38,6 @@ index 86fa46e..6653bd1 100644
 +  double confidence = 0;
 +};
 +std::vector<Rune> lesson03_rune_detection(const cv::Mat& image);
-+void setMinArmorConfidence(float value);
-+void setKeepBestArmor(bool value);
  std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
 -    TimePoint timestamp, const Eigen::Quaterniond& imu_q, const CameraCalibration& calibration, TrackingState& state);
 +    TimePoint timestamp, const Eigen::Quaterniond& imu_q,
@@ -70,10 +46,10 @@ index 86fa46e..6653bd1 100644
  Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed);
  }  // namespace training
 diff --git a/include/tracking_state.hpp b/include/tracking_state.hpp
-index 3f3cc22..42a3d40 100644
+index 3f3cc22..30f956a 100644
 --- a/include/tracking_state.hpp
 +++ b/include/tracking_state.hpp
-@@ -1,8 +1,25 @@
+@@ -1,8 +1,22 @@
  #pragma once
 +#include <Eigen/Geometry>
 +#include <optional>
@@ -94,10 +70,7 @@ index 3f3cc22..42a3d40 100644
 +      Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
 +  double last_time_sec = 0.0;
 +  double last_distance = 0.0;
-+  // 连续丢失帧计数：短时丢失用预测顶住，不立刻清状态。
-+  int miss_frames = 0;
-+  // 最近一次被选中的装甲板在相机系下的 PnP 平移（标定用）。
-+  Eigen::Vector3d last_camera_xyz = Eigen::Vector3d::Zero();  // m，PnP 距离，用于选板
++  Eigen::Vector3d last_camera_xyz = Eigen::Vector3d::Zero();  // 标定用：PnP 相机系平移  // m，PnP 距离，用于选板
  };
  }  // namespace training
 diff --git a/include/types.hpp b/include/types.hpp
@@ -180,10 +153,10 @@ index 04b8637..660b932 100644
        1303.6753236814714, 0, 720, 0, 1303.6753236814714, 540, 0, 0, 1};
    std::array<double, 5> distort_coeffs{0, 0, 0, 0, 0};
 diff --git a/lessons/lesson02_io.cpp b/lessons/lesson02_io.cpp
-index a7f8efc..30b3637 100644
+index a7f8efc..b01440f 100644
 --- a/lessons/lesson02_io.cpp
 +++ b/lessons/lesson02_io.cpp
-@@ -1,20 +1,291 @@
+@@ -1,20 +1,209 @@
  #include "io_context.hpp"
 +
 +#include "vision_gt.hpp"
@@ -195,7 +168,6 @@ index a7f8efc..30b3637 100644
 +#include <sensor_msgs/msg/image.hpp>
 +
  #include <chrono>
-+#include <deque>
 +#include <cstdio>
 +#include <map>
 +#include <memory>
@@ -229,21 +201,6 @@ index a7f8efc..30b3637 100644
 +  Eigen::Vector3d gimbal_position = Eigen::Vector3d::Zero();
 +  Eigen::Quaterniond gimbal_rotation = Eigen::Quaterniond::Identity();
 +  bool has_gimbal = false;
-+  // 底盘与云台分层的量：云台世界姿态 = 底盘姿态 × 云台局部姿态。
-+  Eigen::Vector3d odom_position = Eigen::Vector3d::Zero();
-+  Eigen::Quaterniond odom_rotation = Eigen::Quaterniond::Identity();
-+  Eigen::Vector3d gimbal_local_position = Eigen::Vector3d::Zero();
-+  Eigen::Quaterniond gimbal_local_rotation = Eigen::Quaterniond::Identity();
-+  bool has_odom = false;
-+  // 图像帧号 + 与图像接收时刻对齐的位姿样本队列。
-+  uint64_t latest_image_id = 0;
-+  uint64_t consumed_image_id = 0;
-+  struct PoseSample {
-+    double recv = 0.0;
-+    Eigen::Quaterniond rotation = Eigen::Quaterniond::Identity();
-+    Eigen::Vector3d origin = Eigen::Vector3d::Zero();
-+  };
-+  std::deque<PoseSample> pose_samples;
 +};
 +
 +Bridge& bridge() {
@@ -259,27 +216,12 @@ index a7f8efc..30b3637 100644
 +    const auto& t = tf.transform.translation;
 +    const auto& q = tf.transform.rotation;
 +    if (child == "odom") {
-+      b.odom_position = Eigen::Vector3d(t.x, t.y, t.z);
-+      b.odom_rotation = Eigen::Quaterniond(q.w, q.x, q.y, q.z);
-+      b.has_odom = true;
-+      b.gimbal_position = b.odom_position;
++      // map -> odom：云台在 map 系中的平移就是这里记录的平移。
++      b.gimbal_position = Eigen::Vector3d(t.x, t.y, t.z);
 +    } else if (child == "gimbal_link") {
-+      b.gimbal_local_position = Eigen::Vector3d(t.x, t.y, t.z);
-+      b.gimbal_local_rotation = Eigen::Quaterniond(q.w, q.x, q.y, q.z);
++      // odom -> gimbal_link：平移为零，旋转为云台姿态。
++      b.gimbal_rotation = Eigen::Quaterniond(q.w, q.x, q.y, q.z);
 +      b.has_gimbal = true;
-+      if (b.has_odom) {
-+        const Eigen::Quaterniond base = b.odom_rotation.normalized();
-+        Bridge::PoseSample sample;
-+        sample.recv = std::chrono::duration<double>(
-+            std::chrono::steady_clock::now().time_since_epoch()).count();
-+        sample.rotation = (base * b.gimbal_local_rotation.normalized()).normalized();
-+        sample.origin = b.odom_position + base * b.gimbal_local_position;
-+        b.pose_samples.push_back(sample);
-+        while (!b.pose_samples.empty() &&
-+               sample.recv - b.pose_samples.front().recv > 1.0) {
-+          b.pose_samples.pop_front();
-+        }
-+      }
 +    } else if (child.rfind("armor_", 0) == 0) {
 +      b.armor_positions[child] = Eigen::Vector3d(t.x, t.y, t.z);
 +    }
@@ -306,7 +248,6 @@ index a7f8efc..30b3637 100644
 +  std::lock_guard<std::mutex> lock(b.mutex);
 +  b.latest_image = std::move(decoded);
 +  b.latest_stamp = Clock::now();
-+  ++b.latest_image_id;
 +  b.has_image = true;
 +}
 +
@@ -316,17 +257,12 @@ index a7f8efc..30b3637 100644
 +  Bridge& b = bridge();
 +  std::lock_guard<std::mutex> lock(b.mutex);
 +  if (!b.has_gimbal || b.armor_positions.empty()) return std::nullopt;
-+  const Eigen::Quaterniond base = b.has_odom ? b.odom_rotation.normalized()
-+                                             : Eigen::Quaterniond::Identity();
 +
 +  std::optional<Eigen::Vector3d> best;
 +  double best_error = 0.0;
 +  for (const auto& [name, world] : b.armor_positions) {
 +    (void)name;
-+    const Eigen::Quaterniond gimbal_world = (base * b.gimbal_local_rotation).normalized();
-+    const Eigen::Vector3d gimbal_world_position =
-+        b.odom_position + base * b.gimbal_local_position;
-+    const Eigen::Vector3d relative = gimbal_world.inverse() * (world - gimbal_world_position);
++    const Eigen::Vector3d relative = b.gimbal_rotation.inverse() * (world - b.gimbal_position);
 +    const double error = (relative - hint).norm();
 +    if (!best || error < best_error) {
 +      best = relative;
@@ -334,30 +270,6 @@ index a7f8efc..30b3637 100644
 +    }
 +  }
 +  if (best_error > 1.0) return std::nullopt;  // 最近的板子也差 1m 以上，认为没对上
-+  return best;
-+}
-+
-+std::optional<Eigen::Vector3d> nearestArmorInWorld(const Eigen::Vector3d& hint) {
-+  Bridge& b = bridge();
-+  std::lock_guard<std::mutex> lock(b.mutex);
-+  if (!b.has_gimbal || b.armor_positions.empty()) return std::nullopt;
-+  const Eigen::Quaterniond base = b.has_odom ? b.odom_rotation.normalized()
-+                                             : Eigen::Quaterniond::Identity();
-+  const Eigen::Quaterniond gimbal_world = (base * b.gimbal_local_rotation).normalized();
-+  const Eigen::Vector3d gimbal_world_position =
-+      b.odom_position + base * b.gimbal_local_position;
-+  std::optional<Eigen::Vector3d> best;
-+  double best_error = 0.0;
-+  for (const auto& [name, world] : b.armor_positions) {
-+    (void)name;
-+    const Eigen::Vector3d relative = gimbal_world.inverse() * (world - gimbal_world_position);
-+    const double error = (relative - hint).norm();
-+    if (!best || error < best_error) {
-+      best = world;
-+      best_error = error;
-+    }
-+  }
-+  if (best_error > 1.0) return std::nullopt;
 +  return best;
 +}
 +
@@ -401,9 +313,6 @@ index a7f8efc..30b3637 100644
 +  {
 +    std::lock_guard<std::mutex> lock(b.mutex);
 +    if (!b.has_image) return std::nullopt;
-+    // 没有新帧就不重复处理。
-+    if (b.latest_image_id == b.consumed_image_id) return std::nullopt;
-+    b.consumed_image_id = b.latest_image_id;
 +    frame = b.latest_image.clone();
 +    stamp = b.latest_stamp;
 +  }
@@ -413,27 +322,9 @@ index a7f8efc..30b3637 100644
 +  data.timestamp = stamp;
 +  {
 +    std::lock_guard<std::mutex> lock(b.mutex);
-+    // 取与图像接收时刻最接近的位姿样本（30 ms 内），避免用到过期 TF。
-+    const double image_recv =
-+        std::chrono::duration<double>(stamp.time_since_epoch()).count();
-+    const Bridge::PoseSample* best = nullptr;
-+    double best_dt = 1e9;
-+    for (const auto& sample : b.pose_samples) {
-+      const double dt = std::abs(sample.recv - image_recv);
-+      if (dt < best_dt) { best_dt = dt; best = &sample; }
-+    }
-+    if (best != nullptr && best_dt <= 0.03) {
-+      data.imu_q = best->rotation;
-+      data.gimbal_origin = best->origin;
-+    } else if (b.has_gimbal) {
-+      const Eigen::Quaterniond base = b.has_odom ? b.odom_rotation.normalized()
-+                                                 : Eigen::Quaterniond::Identity();
-+      data.imu_q = (base * b.gimbal_local_rotation.normalized()).normalized();
-+      data.gimbal_origin = b.odom_position + base * b.gimbal_local_position;
-+    } else {
-+      data.imu_q = Eigen::Quaterniond::Identity();
-+      data.gimbal_origin = b.odom_position;
-+    }
++    data.imu_q = b.has_gimbal ? b.gimbal_rotation.normalized()
++                              : Eigen::Quaterniond::Identity();
++    data.gimbal_origin = b.gimbal_position;
 +  }
 +  data.bullet_speed = 25.0;  // 仿真弹速，第四讲预测与第五讲解算使用
 +  return data;
@@ -479,14 +370,13 @@ index a7f8efc..30b3637 100644
  }
  }  // namespace training::io
 diff --git a/lessons/lesson03_detection.cpp b/lessons/lesson03_detection.cpp
-index c9cbbd8..b7587d5 100644
+index c9cbbd8..91958c8 100644
 --- a/lessons/lesson03_detection.cpp
 +++ b/lessons/lesson03_detection.cpp
-@@ -1,13 +1,453 @@
+@@ -1,13 +1,332 @@
  #include "lessons.hpp"
  
 +#include <opencv2/imgproc.hpp>
-+#include <opencv2/imgcodecs.hpp>
 +
 +#include <algorithm>
 +#include <array>
@@ -517,10 +407,10 @@ index c9cbbd8..b7587d5 100644
 +constexpr float kMinBarHeight = 16.0F;    // px，太小的灯条不可靠
 +constexpr float kMinBarAspect = 1.55F;    // 高/宽，灯条是细长条
 +constexpr float kMaxBarWidth = 90.0F;     // px，太宽的多半是车体反光
-+constexpr double kMinBarArea = 14.0;      // px^2（远距离灯条只有十几像素）
++constexpr double kMinBarArea = 35.0;      // px^2
 +
 +// 灯条配对的几何约束。
-+constexpr float kMaxHeightDiff = 0.50F;   // 斜视时两侧灯条高度差会变大，放宽
++constexpr float kMaxHeightDiff = 0.40F;   // 两条灯条高度差 / 较高者
 +constexpr float kMaxCenterOffset = 0.42F; // 竖直中心差 / 平均灯条高度
 +constexpr float kMaxTiltDiff = 20.0F;     // 倾斜角差，单位度
 +constexpr float kMinGapRatio = 0.28F;     // 灯条净间距 / 平均灯条高度
@@ -528,8 +418,7 @@ index c9cbbd8..b7587d5 100644
 +constexpr float kMinArmorAspect = 1.60F;  // 装甲板外接框 宽/高
 +constexpr float kMaxArmorAspect = 5.00F;
 +constexpr float kLargeArmorAspect = 2.85F; // 超过即视为大装甲板（哨兵）
-+float g_minConfidence = 0.62F;  // 可由 config 调整（0~1）
-+bool g_keepBestArmor = false;   // 场上多于一个框时只保留置信度最高的那个
++constexpr float kMinConfidence = 0.62F;
 +constexpr float kSuppressIou = 0.45F;
 +
 +struct LightBar {
@@ -547,23 +436,15 @@ index c9cbbd8..b7587d5 100644
 +  cv::Mat blue_low, blue_high, red_low1, red_high1, red_low2, red_high2;
 +  cv::inRange(hsv, cv::Scalar(85, 120, 120), cv::Scalar(135, 255, 255), blue_low);
 +  cv::inRange(hsv, cv::Scalar(85, 60, 190), cv::Scalar(135, 255, 255), blue_high);
-+  // 远处/侧向的灯条偏暗（V 只有 60~120），单独补一张“暗灯条”掩膜，
-+  // 否则离远了或背光时整块装甲都检不出来。
-+  cv::Mat blue_dim;
-+  cv::inRange(hsv, cv::Scalar(85, 95, 45), cv::Scalar(135, 255, 135), blue_dim);
 +  cv::bitwise_or(blue_low, blue_high, blue_mask);
-+  cv::bitwise_or(blue_mask, blue_dim, blue_mask);
 +
 +  cv::inRange(hsv, cv::Scalar(0, 130, 130), cv::Scalar(12, 255, 255), red_low1);
 +  cv::inRange(hsv, cv::Scalar(168, 130, 130), cv::Scalar(180, 255, 255), red_high1);
 +  cv::inRange(hsv, cv::Scalar(0, 70, 190), cv::Scalar(12, 255, 255), red_low2);
 +  cv::inRange(hsv, cv::Scalar(168, 70, 190), cv::Scalar(180, 255, 255), red_high2);
-+  cv::Mat red_dim;
-+  cv::inRange(hsv, cv::Scalar(0, 95, 45), cv::Scalar(12, 255, 135), red_dim);
 +  cv::bitwise_or(red_low1, red_high1, red_mask);
 +  cv::bitwise_or(red_mask, red_low2, red_mask);
 +  cv::bitwise_or(red_mask, red_high2, red_mask);
-+  cv::bitwise_or(red_mask, red_dim, red_mask);
 +
 +  // 灯条偶尔会被号码/支架切断，闭运算把同一根灯条上的碎片接回去。
 +  const cv::Mat kernel =
@@ -645,22 +526,10 @@ index c9cbbd8..b7587d5 100644
 +
 +}  // namespace
 +
-+void setMinArmorConfidence(float value) {
-+  g_minConfidence = std::clamp(value, 0.0F, 0.99F);
-+}
-+
-+void setKeepBestArmor(bool value) { g_keepBestArmor = value; }
-+
  std::vector<Armor> lesson03_detection(const cv::Mat& image) {
 -  // TODO(第三讲)：实现装甲板检测，填写角点、大小板、编号与置信度。
 -  (void)image;
 -  return {};
-+  if (std::getenv("LESSON03_DUMP") != nullptr) {
-+    static int dump_count = 0;
-+    if (++dump_count % 60 == 0) {
-+      cv::imwrite("/tmp/det_dump.png", image);
-+    }
-+  }
 +  if (image.empty() || image.type() != CV_8UC3) return {};
 +
 +  cv::Mat hsv;
@@ -670,15 +539,8 @@ index c9cbbd8..b7587d5 100644
 +
 +  cv::Mat blue_mask, red_mask;
 +  buildColorMasks(hsv, blue_mask, red_mask);
-+  cv::Mat color_mask;
-+  cv::bitwise_or(blue_mask, red_mask, color_mask);
 +
 +  std::vector<LightBar> bars = findLightBars(blue_mask, 0);
-+  if (std::getenv("LESSON03_DEBUG") != nullptr) {
-+    const size_t blue_count = bars.size();
-+    std::vector<LightBar> probe_red = findLightBars(red_mask, 1);
-+    std::fprintf(stderr, "[bars] blue=%zu red=%zu\n", blue_count, probe_red.size());
-+  }
 +  std::vector<LightBar> red_bars = findLightBars(red_mask, 1);
 +  bars.insert(bars.end(), red_bars.begin(), red_bars.end());
 +
@@ -697,19 +559,12 @@ index c9cbbd8..b7587d5 100644
 +      const float mean_height = 0.5F * (left.height + right.height);
 +      const float height_diff =
 +          std::abs(left.height - right.height) / std::max(left.height, right.height);
-+      const bool dbg = std::getenv("LESSON03_DEBUG") != nullptr;
-+      if (height_diff > kMaxHeightDiff) {
-+        if (dbg) std::fprintf(stderr, "[rej] height %.2f\n", height_diff);
-+        continue;
-+      }
++      if (height_diff > kMaxHeightDiff) continue;
 +
 +      const float center_offset =
 +          std::abs(left.top.y + left.height * 0.5F - (right.top.y + right.height * 0.5F)) /
 +          mean_height;
-+      if (center_offset > kMaxCenterOffset) {
-+        if (dbg) std::fprintf(stderr, "[rej] center %.2f\n", center_offset);
-+        continue;
-+      }
++      if (center_offset > kMaxCenterOffset) continue;
 +
 +      if (std::abs(left.tilt - right.tilt) > kMaxTiltDiff) continue;
 +
@@ -723,45 +578,14 @@ index c9cbbd8..b7587d5 100644
 +      const float gap = (right.top.x - right.width * 0.5F) -
 +                        (left.top.x + left.width * 0.5F);
 +      const float gap_ratio = gap / mean_height;
-+      const float provisional_width =
-+          (right.top.x + right.width * 0.5F) - (left.top.x - left.width * 0.5F);
-+      const bool small_box = provisional_width < 80.0F;  // 远距离的小目标
-+      if (small_box) {
-+        if (gap_ratio < 0.20F || gap_ratio > 6.0F) continue;
-+      } else if (gap_ratio < kMinGapRatio || gap_ratio > kMaxGapRatio) {
-+        if (dbg) std::fprintf(stderr, "[rej] gap %.2f\n", gap_ratio);
-+        continue;
-+      }
++      if (gap_ratio < kMinGapRatio || gap_ratio > kMaxGapRatio) continue;
 +
 +      const auto corners = makeCorners(left, right);
 +      // 用外接矩形判断大小板：斜着看时三角函数的宽度会被低估，bbox 更稳定。
 +      const cv::Rect2f box = cv::boundingRect(corners);
 +      if (box.height <= 1.0F) continue;
 +      const float aspect = box.width / box.height;
-+      const float min_aspect = box.width < 80.0F ? 1.35F : kMinArmorAspect;
-+      if (aspect < min_aspect || aspect > kMaxArmorAspect) {
-+        if (dbg) std::fprintf(stderr, "[rej] aspect %.2f w=%.0f h=%.0f\n", aspect, box.width, box.height);
-+        continue;
-+      }
-+
-+      // 板面检查：真装甲板中间是“暗底 + 数字”，两条灯条只贴在左右边缘。
-+      // 如果框的中部还出现灯条颜色（说明这个框把另一块真板包了进去，
-+      // 典型是整车侧面被当成一块板），直接排除。
-+      if (!color_mask.empty() && box.width >= 80.0F) {
-+        const int x0 = std::max(0, static_cast<int>(box.x + box.width * 0.30F));
-+        const int x1 = std::min(color_mask.cols, static_cast<int>(box.x + box.width * 0.70F));
-+        const int y0 = std::max(0, static_cast<int>(box.y + box.height * 0.15F));
-+        const int y1 = std::min(color_mask.rows, static_cast<int>(box.y + box.height * 0.85F));
-+        if (x1 > x0 && y1 > y0) {
-+          const cv::Rect middle(x0, y0, x1 - x0, y1 - y0);
-+          const double colored = cv::countNonZero(color_mask(middle));
-+          const double fraction = colored / static_cast<double>(middle.area());
-+          if (fraction > 0.12) {
-+            if (dbg) std::fprintf(stderr, "[rej] interior %.2f w=%.0f\n", fraction, box.width);
-+            continue;  // 中部有灯条颜色 → 不是一块板
-+          }
-+        }
-+      }
++      if (aspect < kMinArmorAspect || aspect > kMaxArmorAspect) continue;
 +
 +      // 置信度由“高度一致 / 倾斜一致 / 间距合理”三项加权，作为后续跟踪的
 +      // 观测权重，也用于视频里的可视化。
@@ -773,15 +597,7 @@ index c9cbbd8..b7587d5 100644
 +          std::exp(-0.5F * std::pow((gap_ratio - ideal_gap) / 0.9F, 2.0F));
 +      const float confidence =
 +          0.45F * size_score + 0.30F * angle_score + 0.25F * gap_score;
-+      // 近距离的框大，假框（整车侧面）也大，要求更高的置信度；
-+      // 远距离的框小、评分天然偏低，用较低的阈值，避免远靶直接丢检测。
-+      const float required_confidence =
-+          box.width > 120.0F ? std::max(0.80F, g_minConfidence)
-+                             : (box.width < 80.0F ? 0.50F : g_minConfidence);
-+      if (confidence < required_confidence) {
-+        if (dbg) std::fprintf(stderr, "[rej] conf %.2f < %.2f w=%.0f\n", confidence, required_confidence, box.width);
-+        continue;
-+      }
++      if (confidence < kMinConfidence) continue;
 +
 +      Armor armor;
 +      // 角点保持灯条外沿（≈ 真实板 135×55 mm），PnP 依赖这个物理尺寸；
@@ -800,59 +616,13 @@ index c9cbbd8..b7587d5 100644
 +  std::vector<Armor> kept;
 +  for (const auto& armor : armors) {
 +    bool duplicate = false;
-+    const cv::Rect2f box = cv::boundingRect(armor.corners);
 +    for (const auto& other : kept) {
-+      const cv::Rect2f other_box = cv::boundingRect(other.corners);
-+      // 同一块板的重复检测往往只重叠 30%~40%，单靠 IoU 抑制不掉；
-+      // 再补一条“中心很近且尺寸接近”的判据，避免同一块板输出两个框。
-+      const float dx = (box.x + box.width * 0.5F) - (other_box.x + other_box.width * 0.5F);
-+      const float dy = (box.y + box.height * 0.5F) - (other_box.y + other_box.height * 0.5F);
-+      const float center_distance = std::sqrt(dx * dx + dy * dy);
-+      const float width_ratio = box.width / std::max(1.0F, other_box.width);
-+      const float height_ratio = box.height / std::max(1.0F, other_box.height);
-+      const bool near_duplicate =
-+          center_distance < 0.55F * std::max(box.width, other_box.width) &&
-+          width_ratio > 0.6F && width_ratio < 1.7F &&
-+          height_ratio > 0.6F && height_ratio < 1.7F;
-+      // 包住真板的大框（整车侧面被当成一块板）也要抑制：真板几乎完全落在它里面。
-+      const cv::Rect2f inter = box & other_box;
-+      const float inter_area = std::max(0.0F, inter.width) * std::max(0.0F, inter.height);
-+      const float min_area = std::min(box.area(), other_box.area());
-+      const bool contained = min_area > 1.0F && inter_area / min_area > 0.6F;
-+      if (std::getenv("LESSON03_DEBUG") != nullptr) {
-+        std::fprintf(stderr,
-+                     "[det] box=(%.0f,%.0f,%.0fx%.0f) conf=%.2f other=(%.0f,%.0f,%.0fx%.0f) "
-+                     "conf=%.2f iou=%.2f near=%d contained=%.2f\n",
-+                     box.x, box.y, box.width, box.height, armor.confidence,
-+                     other_box.x, other_box.y, other_box.width, other_box.height,
-+                     other.confidence, iou(armor.corners, other.corners),
-+                     static_cast<int>(near_duplicate),
-+                     min_area > 1.0F ? inter_area / min_area : 0.0F);
-+      }
-+      if (iou(armor.corners, other.corners) > kSuppressIou || near_duplicate || contained) {
++      if (iou(armor.corners, other.corners) > kSuppressIou) {
 +        duplicate = true;
 +        break;
 +      }
 +    }
 +    if (!duplicate) kept.push_back(armor);
-+  }
-+  // 场上出现两个以上框时，只保留置信度（画面里的 SMALL 0.xx）最高的一个。
-+  if (g_keepBestArmor && kept.size() > 1) {
-+    const auto best = std::max_element(
-+        kept.begin(), kept.end(),
-+        [](const Armor& a, const Armor& b) { return a.confidence < b.confidence; });
-+    const Armor best_armor = *best;
-+    kept.clear();
-+    kept.push_back(best_armor);
-+  }
-+  if (std::getenv("LESSON03_DEBUG") != nullptr) {
-+    std::fprintf(stderr, "[det-final] n=%zu", kept.size());
-+    for (const auto& armor : kept) {
-+      const cv::Rect2f box = cv::boundingRect(armor.corners);
-+      std::fprintf(stderr, " (%.0f,%.0f,%.0fx%.0f c=%.2f)",
-+                   box.x, box.y, box.width, box.height, armor.confidence);
-+    }
-+    std::fprintf(stderr, "\n");
 +  }
 +  return kept;
 +}
@@ -944,14 +714,13 @@ index c9cbbd8..b7587d5 100644
  }
  }  // namespace training
 diff --git a/lessons/lesson04_tracking.cpp b/lessons/lesson04_tracking.cpp
-index d0a03a2..82b0caa 100644
+index d0a03a2..8d07957 100644
 --- a/lessons/lesson04_tracking.cpp
 +++ b/lessons/lesson04_tracking.cpp
-@@ -1,28 +1,261 @@
+@@ -1,28 +1,243 @@
  #include "lessons.hpp"
  
 +#include <opencv2/calib3d.hpp>
-+#include <opencv2/imgproc.hpp>
 +
 +#include <algorithm>
 +#include <cmath>
@@ -1110,8 +879,8 @@ index d0a03a2..82b0caa 100644
 +  Eigen::Vector3d best_position = Eigen::Vector3d::Zero();
 +  double best_distance = 0.0;
 +
-+  // 已锁定时选“离上一帧位置最近”的板，避免在多块板之间来回跳；
-+  // 首次锁定或跳得太远时退回“离相机最近”。
++  // 锁定后优先选“离上一帧位置最近”的板；否则选离相机最近的。
++  // 正板和侧板相距只有 0.3~0.5 m，按距离选会导致每帧换板、世界坐标跳变。
 +  const bool tracking = state.valid;
 +  double best_score = 0.0;
 +  for (const auto& armor : armors) {
@@ -1123,10 +892,7 @@ index d0a03a2..82b0caa 100644
 +    const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 +
 +    const double distance = world_xyz.norm();
-+    const double box_width = cv::boundingRect(armor.corners).width;
-+    // 未锁定时优先选“最正对相机”的板（框最宽），侧板虽然也可能被检出，
-+    // 但打它没有意义，而且会让速度估计乱跳。
-+    const double score = tracking ? (world_xyz - state.position).norm() : -box_width;
++    const double score = tracking ? (world_xyz - state.position).norm() : distance;
 +    if (!found || score < best_score) {
 +      found = true;
 +      best_score = score;
@@ -1135,8 +901,8 @@ index d0a03a2..82b0caa 100644
 +      state.last_camera_xyz = camera_xyz;
 +    }
 +  }
++  // 跳变超过 0.35 m：认为原板丢失，按“离相机最近”重新捕获。
 +  if (tracking && found && best_score > 0.35) {
-+    // 跳变过大：当作重新捕获，用最近的板。
 +    found = false;
 +    for (const auto& armor : armors) {
 +      Eigen::Vector3d camera_xyz;
@@ -1155,23 +921,9 @@ index d0a03a2..82b0caa 100644
 +  }
 +
 +  if (!found) {
-+    // 短时丢失：保持滤波状态，用上一帧速度和加速度外推，最多顶 150 ms。
-+    // 超过之后才判定目标丢失，避免一帧漏检就把状态清空、云台跟着乱跳。
-+    const double now = std::chrono::duration<double>(timestamp.time_since_epoch()).count();
-+    const double gap = state.last_time_sec > 0.0 ? now - state.last_time_sec : 1e9;
-+    if (state.valid && gap < 0.15 && ++state.miss_frames <= 8) {
-+      Target held;
-+      held.position = state.position + state.velocity * gap +
-+                      0.5 * state.acceleration * gap * gap - world_origin;
-+      held.velocity = state.velocity;
-+      held.acceleration = state.acceleration;
-+      return held;
-+    }
 +    state.valid = false;
-+    state.miss_frames = 0;
 +    return std::nullopt;
 +  }
-+  state.miss_frames = 0;
 +
 +  // 常加速度卡尔曼：先用上一帧状态预测，再用 PnP 位置更新。
 +  Eigen::Vector3d position = best_position;
@@ -1230,7 +982,7 @@ index d0a03a2..82b0caa 100644
  }
  }  // namespace training
 diff --git a/lessons/lesson05_aiming.cpp b/lessons/lesson05_aiming.cpp
-index bb2b357..ba7efc3 100644
+index bb2b357..623d1d2 100644
 --- a/lessons/lesson05_aiming.cpp
 +++ b/lessons/lesson05_aiming.cpp
 @@ -1,5 +1,8 @@
@@ -1242,7 +994,7 @@ index bb2b357..ba7efc3 100644
  namespace training {
  // 第五讲：弹道解算
  //
-@@ -15,8 +18,65 @@ namespace training {
+@@ -15,8 +18,69 @@ namespace training {
  //   - yaw     : 世界/IMU 参考系下的绝对偏航角，单位 rad；
  //   - pitch   : 世界/IMU 参考系下的绝对俯仰角，单位 rad。
  // 验收：仿真器完成静止靶、平移靶任务。
@@ -1284,7 +1036,11 @@ index bb2b357..ba7efc3 100644
 +  double theta = 0.0;
 +  bool solvable = false;
 +  for (int i = 0; i < kMaxIterations; ++i) {
-+    hit = target.position + target.velocity * (dt1 + delay + tf);
++    // 提前量限幅：速度估计偶尔有尖峰，不限制会把指令甩出十几度。
++    Eigen::Vector3d offset = target.velocity * (dt1 + delay + tf);
++    const double max_lead = 0.25;  // m
++    if (offset.norm() > max_lead) offset *= max_lead / offset.norm();
++    hit = target.position + offset;
 +    const double d = std::hypot(hit.x(), hit.y());  // 水平距离，不是直线距离
 +    const double h = hit.z();
 +    double new_tf = 0.0;
@@ -1311,7 +1067,7 @@ index bb2b357..ba7efc3 100644
  }
  }  // namespace training
 diff --git a/src/main.cpp b/src/main.cpp
-index 4a7bf8c..416668c 100644
+index 4a7bf8c..9f4af9a 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,13 +1,107 @@
@@ -1422,7 +1178,7 @@ index 4a7bf8c..416668c 100644
  int main(int argc, char** argv) {
    std::signal(SIGINT, on_signal);
    std::signal(SIGTERM, on_signal);
-@@ -17,21 +111,169 @@ int main(int argc, char** argv) {
+@@ -17,21 +111,147 @@ int main(int argc, char** argv) {
    training::TrackingState tracking;
    devices.open();
  
@@ -1459,47 +1215,28 @@ index 4a7bf8c..416668c 100644
 -          armors, input->timestamp, input->imu_q, calibration, tracking);
 -      if (target)
 +          armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
-+      if (devices.config.calib_sweep) {
-+        // 标定扫描：绕初始方向 ±30°、俯仰 ±17° 缓慢摆动，采集多姿态样本。
++      if (std::getenv("CALIB_SWEEP") != nullptr) {
 +        static double phase = 0.0;
 +        phase += 0.02;
 +        command.control = true;
 +        command.shoot = false;
-+        command.yaw = -training::kPi * 0.5 + 0.03 * std::sin(phase * 0.9);
-+        command.pitch = 0.17 * std::sin(phase * 0.7) + 25.0 * training::kPi / 180.0;
++        command.yaw = -training::kPi * 0.5 + 0.14 * std::sin(phase * 0.9);   // ±8°
++        command.pitch = 25.0 * training::kPi / 180.0 + 0.09 * std::sin(phase * 0.6);  // ±5°
 +      } else if (target) {
          command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
-+        if (std::getenv("AIM_DEBUG") != nullptr && armors.size() == 1) {
-+          const Eigen::Vector3d relative = input->imu_q.inverse() * target->position;
-+          if (const auto gt = training::io::nearestArmorInGimbal(relative)) {
-+            const Eigen::Vector3d gt_world = input->imu_q * (*gt);
-+            const double cmd_yaw = command.yaw * 180.0 / training::kPi;
-+            const double gt_yaw = std::atan2(gt_world.y(), gt_world.x()) * 180.0 / training::kPi;
-+            const double dx = target->position.x(), dy = target->position.y();
-+            const double pnp_yaw = std::atan2(dy, dx) * 180.0 / training::kPi;
-+            static int dbg = 0;
-+            if (++dbg % 25 == 0) {
-+              std::fprintf(stderr, "[aim] cmd=%.1f pnp=%.1f gt=%.1f err=%.1f\n",
-+                           cmd_yaw, pnp_yaw, gt_yaw, gt_yaw - cmd_yaw);
-+            }
-+          }
-+        }
 +        // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
 +        if (command.control && devices.config.allow_fire) command.shoot = true;
 +
 +      }
 +
-+      if (devices.config.calib_sweep && target && !armors.empty()) {
-+        const Eigen::Vector3d relative = input->imu_q.inverse() * target->position;
-+        if (const auto gt = training::io::nearestArmorInWorld(relative)) {
-+          const Eigen::Quaterniond& q = input->imu_q;
-+          std::fprintf(stderr,
-+                       "[calib] t=(%.4f,%.4f,%.4f) q=(%.6f,%.6f,%.6f,%.6f) gim=(%.4f,%.4f,%.4f) gt=(%.4f,%.4f,%.4f)\n",
-+                       tracking.last_camera_xyz.x(), tracking.last_camera_xyz.y(),
-+                       tracking.last_camera_xyz.z(), q.w(), q.x(), q.y(), q.z(),
-+                       input->gimbal_origin.x(), input->gimbal_origin.y(),
-+                       input->gimbal_origin.z(), gt->x(), gt->y(), gt->z());
-+        }
++      if (std::getenv("CALIB_LOG") != nullptr && target && !armors.empty()) {
++        const Eigen::Quaterniond& q = input->imu_q;
++        std::fprintf(stderr,
++                     "[calib] t=(%.4f,%.4f,%.4f) q=(%.6f,%.6f,%.6f,%.6f) gim=(%.4f,%.4f,%.4f)\n",
++                     tracking.last_camera_xyz.x(), tracking.last_camera_xyz.y(),
++                     tracking.last_camera_xyz.z(), q.w(), q.x(), q.y(), q.z(),
++                     input->gimbal_origin.x(), input->gimbal_origin.y(),
++                     input->gimbal_origin.z());
 +      }
 +
 +      // 第四讲可视化：PnP 位姿 vs 仿真真值；预测 250ms 后的位置并统计误差。
@@ -1528,12 +1265,9 @@ index 4a7bf8c..416668c 100644
 +                                          0.5 * target->acceleration * kPredictAhead * kPredictAhead;
 +        predictions.emplace_back(now_sec, predicted);
 +
-+        // 画 250ms 后的预测框（青色，仅调试开关打开时）。predicted 是相对云台
-+        // 原点的向量，投影前要先加回原点，否则框会被甩到十几米外。
-+        if (devices.config.show_prediction && !armors.empty()) {
-+          if (const auto predicted_px = projectWorld(
-+                  predicted + input->gimbal_origin, input->imu_q, input->gimbal_origin,
-+                  calibration)) {
++        // 画 250ms 后的预测框（青色）：预测点投回图像，框按距离缩放。
++        if (!armors.empty()) {
++          if (const auto predicted_px = projectWorld(predicted, input->imu_q, input->gimbal_origin, calibration)) {
 +            const cv::Rect2f box = cv::boundingRect(armors.front().corners);
 +            const double current_z = target->position.norm();
 +            const double predicted_z = predicted.norm();
@@ -1573,7 +1307,7 @@ index 4a7bf8c..416668c 100644
 +          cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
 +                      0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
 +        }
-+        if (devices.config.show_prediction && has_pred_error) {
++        if (has_pred_error) {
 +          std::snprintf(line, sizeof(line), "pred error @250ms: %.1f cm", last_pred_error * 100.0);
 +          cv::putText(input->image, line, cv::Point(24, input->image.rows - 24),
 +                      cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);

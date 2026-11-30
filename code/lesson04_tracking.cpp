@@ -139,20 +139,44 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   Eigen::Vector3d best_position = Eigen::Vector3d::Zero();
   double best_distance = 0.0;
 
+  // 锁定后优先选“离上一帧位置最近”的板；否则选离相机最近的。
+  // 正板和侧板相距只有 0.3~0.5 m，按距离选会导致每帧换板、世界坐标跳变。
+  const bool tracking = state.valid;
+  double best_score = 0.0;
   for (const auto& armor : armors) {
     Eigen::Vector3d camera_xyz;
     if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
 
-    // 相机系 → 云台系 → 世界系（IMU 稳定系）。
     const Eigen::Vector3d gimbal_xyz =
         calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
     const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
 
     const double distance = world_xyz.norm();
-    if (!found || distance < best_distance) {
+    const double score = tracking ? (world_xyz - state.position).norm() : distance;
+    if (!found || score < best_score) {
       found = true;
+      best_score = score;
       best_distance = distance;
       best_position = world_xyz;
+      state.last_camera_xyz = camera_xyz;
+    }
+  }
+  // 跳变超过 0.35 m：认为原板丢失，按“离相机最近”重新捕获。
+  if (tracking && found && best_score > 0.35) {
+    found = false;
+    for (const auto& armor : armors) {
+      Eigen::Vector3d camera_xyz;
+      if (!solveArmorPose(armor, calibration, camera_xyz)) continue;
+      const Eigen::Vector3d gimbal_xyz =
+          calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
+      const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
+      const double distance = world_xyz.norm();
+      if (!found || distance < best_distance) {
+        found = true;
+        best_distance = distance;
+        best_position = world_xyz;
+        state.last_camera_xyz = camera_xyz;
+      }
     }
   }
 
