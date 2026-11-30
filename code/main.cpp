@@ -242,9 +242,11 @@ int main(int argc, char** argv) {
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
                 dist / std::max(1.0, input->bullet_speed), 0.02, 0.6);
+            // 提前量系数：默认 0（先不加提前量，便于测基线 DPS）。
+            // 需要时用环境变量打开：LEAD_GAIN=1.0
             static const double lead_gain = [] {
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.0;
+              return env ? std::atof(env) : 0.0;
             }();
             const double cx_set = cx0 + lead_gain * (v_cam.y() * lead_s / dist) * fx;
             // 比例 + 积分：纯比例跟随匀速目标会留下恒定稳态误差（落后），
