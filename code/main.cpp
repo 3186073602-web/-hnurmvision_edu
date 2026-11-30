@@ -235,9 +235,21 @@ int main(int argc, char** argv) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double cx = box.x + box.width * 0.5;
             const double cy = box.y + box.height * 0.5;
-            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx0）时要
-            // 减小 yaw 才能把板拉回中心。
-            double dy = kServoGain * (cx0 - cx) / fx;
+            // 速度前馈：移动靶要提前一个“飞行时间 + 处理延迟”的角度，
+            // 否则伺服中心对准的是“现在的位置”，子弹到的时候目标已经跑了。
+            const Eigen::Vector3d v_cam = input->imu_q.inverse() * target->velocity;
+            const double dist = std::max(0.5, target->position.norm());
+            const double lead_s = std::clamp(
+                std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
+                dist / std::max(1.0, input->bullet_speed), 0.02, 0.6);
+            static const double lead_gain = [] {
+              const char* env = std::getenv("LEAD_GAIN");
+              return env ? std::atof(env) : 1.0;
+            }();
+            const double cx_set = cx0 + lead_gain * (v_cam.y() * lead_s / dist) * fx;
+            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
+            // 减小 yaw 才能把板拉到设定点。
+            double dy = kServoGain * (cx_set - cx) / fx;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
