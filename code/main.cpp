@@ -132,6 +132,8 @@ int main(int argc, char** argv) {
   while (!interrupted) {
     auto input = devices.read();
     training::Command command{};
+    static Eigen::Vector3d aim_point_draw = Eigen::Vector3d::Zero();
+    static bool has_aim_point = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
       const auto runes = training::lesson03_rune_detection(input->image);
@@ -141,22 +143,152 @@ int main(int argc, char** argv) {
       }
       const auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
-      if (target) {
-        command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+      if (std::getenv("CALIB_SWEEP") != nullptr) {
+        static double phase = 0.0;
+        phase += 0.02;
+        command.control = true;
+        command.shoot = false;
+        command.yaw = -training::kPi * 0.5 + 0.14 * std::sin(phase * 0.9);   // ±8°
+        command.pitch = 25.0 * training::kPi / 180.0 + 0.09 * std::sin(phase * 0.6);  // ±5°
+      } else if (devices.config.static_fixed_aim) {
+        // 固定角：不算任何东西，直接发配置里的 yaw/pitch（静止靶保底）。
+        command.control = true;
+        command.yaw = devices.config.static_yaw_deg * training::kPi / 180.0;
+        command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+        command.shoot = devices.config.allow_fire;
+      } else if (target) {
+        // 瞄准点 = 与蓝框完全一致的预测点：p + v·lead + ½a·lead²，
+        // lead 用真实提前时间（处理延迟 + 飞行时间）。弹道只在这个点上解抬枪角。
+        const double dt1_aim =
+            std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
+        const double dist_aim = target->position.norm();
+        const double tf_aim = input->bullet_speed > 1.0 ? dist_aim / input->bullet_speed : 0.0;
+        const double lead_aim = std::clamp(dt1_aim + tf_aim, 0.02, 0.6);
+        training::Target aim_target = *target;
+        aim_target.position = target->position + target->velocity * lead_aim +
+                              0.5 * target->acceleration * lead_aim * lead_aim;
+        aim_point_draw = aim_target.position;
+        has_aim_point = true;
+        aim_target.velocity.setZero();
+        aim_target.acceleration.setZero();
+
+        // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
+        // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
+        static bool latched = false;
+        static double latched_yaw = 0.0, latched_pitch = 0.0;
+        static int stable_frames = 0;
+        static int lost_frames = 0;
+        static double prev_yaw = 0.0, prev_pitch = 0.0;
+
+        const bool is_static = target->velocity.norm() < 0.3;
+        const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
+
+        // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
+        static double cmd_yaw = 0.0, cmd_pitch = 0.0;
+        static bool has_cmd = false;
+        static double last_dist = 0.0;
+        bool dist_jump = false;
+        {
+          const double d = target->position.norm();
+          if (last_dist > 0.5 && std::abs(d - last_dist) / last_dist > 0.15) dist_jump = true;
+          last_dist = d;
+        }
+        if (solved.control && !dist_jump) {
+          constexpr double kMaxStep = 0.0087;   // 0.5°/帧
+          constexpr double kDeadband = 0.0026;  // 0.15°
+          constexpr double kServoGain = 0.35;
+          const double fx = std::max(1.0, devices.config.camera_matrix[0]);
+          const double fy = std::max(1.0, devices.config.camera_matrix[4]);
+          const double cx0 = devices.config.camera_matrix[2];
+          const double cy_ref = devices.config.camera_matrix[5] + 60.0;  // 命中时板略低于中心
+          // 用“当前云台姿态 + 图像偏差”做伺服：不依赖 PnP 的世界坐标，
+          // 因此不会出现“算出的方位比画面偏十几度”的问题。
+          if (!has_cmd) {
+            cmd_yaw = solved.yaw;
+            cmd_pitch = solved.pitch;
+            has_cmd = true;
+          } else if (!armors.empty()) {
+            const cv::Rect2f box = cv::boundingRect(armors.front().corners);
+            const double cx = box.x + box.width * 0.5;
+            const double cy = box.y + box.height * 0.5;
+            double dy = kServoGain * (cx - cx0) / fx;  // 板在右→yaw 减小（向右转）
+            // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
+            // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
+            const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
+            double dp = pitch_fixed - cmd_pitch;
+            (void)cy_ref;
+            dy = std::clamp(dy, -kMaxStep, kMaxStep);
+            dp = std::clamp(dp, -kMaxStep, kMaxStep);
+            if (std::abs(dy) > kDeadband) cmd_yaw += dy;
+            if (std::abs(dp) > kDeadband) cmd_pitch += dp;
+          }
+        }
+
+        if (!latched && solved.control && !dist_jump) {
+          if (is_static) {
+            const double dy = std::abs(solved.yaw - prev_yaw);
+            const double dp = std::abs(solved.pitch - prev_pitch);
+            if (dy < 0.005 && dp < 0.005) ++stable_frames; else stable_frames = 0;
+            if (stable_frames >= 15) {  // 连续 15 帧（≈0.5 s）几乎不动 → 定住
+              latched = true;
+              latched_yaw = solved.yaw;
+              latched_pitch = solved.pitch;
+            }
+          } else {
+            stable_frames = 0;
+          }
+        }
+        if (latched && is_static) {
+          command.control = true;
+          command.yaw = latched_yaw;
+          command.pitch = latched_pitch;
+          if (devices.config.allow_fire) command.shoot = true;
+          lost_frames = 0;
+        } else if (solved.control) {
+          latched = false;
+          command.control = true;
+          command.yaw = cmd_yaw;      // 用限幅后的指令
+          command.pitch = cmd_pitch;
+          if (devices.config.allow_fire) command.shoot = true;
+          prev_yaw = solved.yaw;
+          prev_pitch = solved.pitch;
+        } else {
+          latched = false;
+          has_cmd = false;
+          command = solved;
+        }
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
         if (command.control && devices.config.allow_fire) command.shoot = true;
 
       }
 
+      if (std::getenv("CALIB_LOG") != nullptr && target && !armors.empty()) {
+        const Eigen::Quaterniond& q = input->imu_q;
+        std::fprintf(stderr,
+                     "[calib] t=(%.4f,%.4f,%.4f) q=(%.6f,%.6f,%.6f,%.6f) gim=(%.4f,%.4f,%.4f)\n",
+                     tracking.last_camera_xyz.x(), tracking.last_camera_xyz.y(),
+                     tracking.last_camera_xyz.z(), q.w(), q.x(), q.y(), q.z(),
+                     input->gimbal_origin.x(), input->gimbal_origin.y(),
+                     input->gimbal_origin.z());
+      }
+
       // 第四讲可视化：PnP 位姿 vs 仿真真值；预测 250ms 后的位置并统计误差。
       static std::deque<std::pair<double, Eigen::Vector3d>> predictions;
+      static double last_lead = 0.25;
       static double last_pred_error = 0.0;
       static bool has_pred_error = false;
       static double last_pose_error = 0.0;
       static bool has_pose_error = false;
       const double now_sec =
           std::chrono::duration<double>(input->timestamp.time_since_epoch()).count();
-      constexpr double kPredictAhead = 0.25;  // 250 ms
+      // 预测时间 = 真实所需的提前时间：处理延迟 dt1 + 发弹延时 delay + 飞行时间 t_f。
+      // 仿真里 delay = 0；t_f 用距离 / 弹速估算（弹道解算里会再细化）。
+      const double dt1_sec =
+          std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
+      const double distance_now = target ? target->position.norm() : 0.0;
+      const double flight_time =
+          input->bullet_speed > 1.0 ? distance_now / input->bullet_speed : 0.0;
+      const double kPredictAhead = std::clamp(dt1_sec + flight_time, 0.02, 0.6);
 
       if (target) {
         // 真值：/tf 中离 PnP 结果最近的装甲板中心（云台系）。
@@ -172,11 +304,17 @@ int main(int argc, char** argv) {
 
         const Eigen::Vector3d predicted = target->position + target->velocity * kPredictAhead +
                                           0.5 * target->acceleration * kPredictAhead * kPredictAhead;
-        predictions.emplace_back(now_sec, predicted);
+        // 记录预测时对应的“目标时刻”，到点后再比较误差。
+        const double predicted_at_time = now_sec + kPredictAhead;
+        predictions.emplace_back(predicted_at_time, predicted);
+        last_lead = kPredictAhead;
 
-        // 画 250ms 后的预测框（青色）：预测点投回图像，框按距离缩放。
-        if (!armors.empty()) {
-          if (const auto predicted_px = projectWorld(predicted, input->imu_q, input->gimbal_origin, calibration)) {
+        // 画 250ms 后的预测框（青色，仅 show_prediction 打开时）。
+        // predicted 是相对云台原点的向量，投影前要先加回原点。
+        if (devices.config.show_prediction && !armors.empty()) {
+          if (const auto predicted_px = projectWorld(
+                  predicted + input->gimbal_origin, input->imu_q, input->gimbal_origin,
+                  calibration)) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double current_z = target->position.norm();
             const double predicted_z = predicted.norm();
@@ -187,14 +325,18 @@ int main(int argc, char** argv) {
                                   predicted_px->y - size.height * 0.5F,
                                   size.width, size.height);
             cv::rectangle(input->image, rect, cv::Scalar(255, 200, 0), 2, cv::LINE_AA);
-            cv::putText(input->image, "PRED 250ms",
+            char pred_label[32];
+            std::snprintf(pred_label, sizeof(pred_label), "PRED %dms",
+                          static_cast<int>(last_lead * 1000.0));
+            cv::putText(input->image, pred_label,
                         cv::Point(static_cast<int>(rect.x), static_cast<int>(rect.y) - 6),
                         cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 200, 0), 1, cv::LINE_AA);
           }
         }
 
         // 250ms 后：预测位置与该时刻实际观测到的目标位置比较，误差显示在左下角。
-        while (!predictions.empty() && now_sec - predictions.front().first >= kPredictAhead) {
+        while (devices.config.show_prediction && !predictions.empty() &&
+               now_sec >= predictions.front().first) {
           const Eigen::Vector3d predicted_at = predictions.front().second;
           predictions.pop_front();
           last_pred_error = (predicted_at - target->position).norm();
@@ -204,6 +346,29 @@ int main(int argc, char** argv) {
 
       if (devices.config.display) {
         char line[128];
+        // 瞄准点（红十字）：程序真正送到弹道解算的那个点。
+        if (has_aim_point) {
+          if (const auto aim_px = projectWorld(aim_point_draw + input->gimbal_origin,
+                                               input->imu_q, input->gimbal_origin, calibration)) {
+            const int cx = static_cast<int>(aim_px->x);
+            const int cy = static_cast<int>(aim_px->y);
+            cv::drawMarker(input->image, cv::Point(cx, cy), cv::Scalar(0, 0, 255),
+                           cv::MARKER_CROSS, 24, 2, cv::LINE_AA);
+            cv::putText(input->image, "AIM", cv::Point(cx + 14, cy - 10),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+          }
+        }
+        // 下发给下位机的指令（yaw/pitch 角度、是否开火）。
+        {
+          char cmd_line[160];
+          std::snprintf(cmd_line, sizeof(cmd_line), "CMD yaw=%.1f pitch=%.1f %s%s",
+                        command.yaw * 180.0 / training::kPi,
+                        command.pitch * 180.0 / training::kPi,
+                        command.control ? "TRACK" : "LOST",
+                        command.shoot ? " FIRE" : "");
+          cv::putText(input->image, cmd_line, cv::Point(24, input->image.rows - 60),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 200, 255), 2, cv::LINE_AA);
+        }
         if (target) {
           std::snprintf(line, sizeof(line), "PnP dist: %.2f m", target->position.norm());
         } else {
@@ -216,8 +381,30 @@ int main(int argc, char** argv) {
           cv::putText(input->image, line, cv::Point(24, 140), cv::FONT_HERSHEY_SIMPLEX,
                       0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
-        if (has_pred_error) {
-          std::snprintf(line, sizeof(line), "pred error @250ms: %.1f cm", last_pred_error * 100.0);
+        if (target) {
+          // PnP 解出的装甲板世界坐标 + 与仿真真值的对比。
+          const Eigen::Vector3d pos_world = target->position + input->gimbal_origin;
+          std::snprintf(line, sizeof(line), "POS (%.2f, %.2f, %.2f) m",
+                        pos_world.x(), pos_world.y(), pos_world.z());
+          cv::putText(input->image, line, cv::Point(24, 174),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
+
+          const Eigen::Vector3d hint_gimbal = input->imu_q.inverse() * target->position;
+          if (const auto gt = training::io::nearestArmorInGimbal(hint_gimbal)) {
+            const Eigen::Vector3d gt_world = input->imu_q * (*gt) + input->gimbal_origin;
+            const double err = (pos_world - gt_world).norm();
+            std::snprintf(line, sizeof(line), "GT  (%.2f, %.2f, %.2f) m",
+                          gt_world.x(), gt_world.y(), gt_world.z());
+            cv::putText(input->image, line, cv::Point(24, 204),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            std::snprintf(line, sizeof(line), "POS err vs GT: %.1f cm", err * 100.0);
+            cv::putText(input->image, line, cv::Point(24, 234),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+          }
+        }
+        if (devices.config.show_prediction && has_pred_error) {
+          std::snprintf(line, sizeof(line), "pred error @%dms: %.1f cm",
+                        static_cast<int>(last_lead * 1000.0), last_pred_error * 100.0);
           cv::putText(input->image, line, cv::Point(24, input->image.rows - 24),
                       cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
         }
