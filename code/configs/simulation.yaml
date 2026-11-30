@@ -3,7 +3,7 @@ display: true
 # 静止靶固定角模式（保底/标定用）：直接发固定角度，不跑闭环。
 static_fixed_aim: false
 # 只检测不瞄准（不发云台/开火指令，只画框）
-detect_only: true
+detect_only: false
 target_yaw_err_gain: 0.28
 target_yaw_ref_deg: -90.0
 static_yaw_deg: -90.0
