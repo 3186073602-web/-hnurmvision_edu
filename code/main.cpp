@@ -211,7 +211,9 @@ int main(int argc, char** argv) {
             const cv::Rect2f box = cv::boundingRect(armors.front().corners);
             const double cx = box.x + box.width * 0.5;
             const double cy = box.y + box.height * 0.5;
-            double dy = kServoGain * (cx - cx0) / fx;  // 板在右→yaw 减小（向右转）
+            // 注意：仿真的 yaw 正方向与实车 RM 约定相反（仿真正 yaw = 向右）。
+            // 这里按仿真标定：板在右（cx>cx0）→ yaw 增大，云台向右，板回到中心。
+            double dy = kServoGain * (cx - cx0) / fx;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
