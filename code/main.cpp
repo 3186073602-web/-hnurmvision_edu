@@ -132,6 +132,8 @@ int main(int argc, char** argv) {
   while (!interrupted) {
     auto input = devices.read();
     training::Command command{};
+    static Eigen::Vector3d aim_point_draw = Eigen::Vector3d::Zero();
+    static bool has_aim_point = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
       const auto runes = training::lesson03_rune_detection(input->image);
@@ -165,6 +167,8 @@ int main(int argc, char** argv) {
         training::Target aim_target = *target;
         aim_target.position = target->position + target->velocity * lead_aim +
                               0.5 * target->acceleration * lead_aim * lead_aim;
+        aim_point_draw = aim_target.position;
+        has_aim_point = true;
         aim_target.velocity.setZero();
         aim_target.acceleration.setZero();
 
@@ -294,6 +298,29 @@ int main(int argc, char** argv) {
 
       if (devices.config.display) {
         char line[128];
+        // 瞄准点（红十字）：程序真正送到弹道解算的那个点。
+        if (has_aim_point) {
+          if (const auto aim_px = projectWorld(aim_point_draw + input->gimbal_origin,
+                                               input->imu_q, input->gimbal_origin, calibration)) {
+            const int cx = static_cast<int>(aim_px->x);
+            const int cy = static_cast<int>(aim_px->y);
+            cv::drawMarker(input->image, cv::Point(cx, cy), cv::Scalar(0, 0, 255),
+                           cv::MARKER_CROSS, 24, 2, cv::LINE_AA);
+            cv::putText(input->image, "AIM", cv::Point(cx + 14, cy - 10),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+          }
+        }
+        // 下发给下位机的指令（yaw/pitch 角度、是否开火）。
+        {
+          char cmd_line[160];
+          std::snprintf(cmd_line, sizeof(cmd_line), "CMD yaw=%.1f pitch=%.1f %s%s",
+                        command.yaw * 180.0 / training::kPi,
+                        command.pitch * 180.0 / training::kPi,
+                        command.control ? "TRACK" : "LOST",
+                        command.shoot ? " FIRE" : "");
+          cv::putText(input->image, cmd_line, cv::Point(24, input->image.rows - 60),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 200, 255), 2, cv::LINE_AA);
+        }
         if (target) {
           std::snprintf(line, sizeof(line), "PnP dist: %.2f m", target->position.norm());
         } else {
