@@ -256,11 +256,23 @@ int main(int argc, char** argv) {
               lead_disp = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
             }
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
+            // 与“匀速+常加速”项做连续混合，避免 v·a 过零时公式硬切换。
+            const double lead_disp_lin = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
+            const double blend = 0.5;  // 两式各占一半，过渡连续
+            lead_disp = blend * lead_disp + (1.0 - blend) * lead_disp_lin;
+            lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
               const char* env = std::getenv("LEAD_GAIN");
               return env ? std::atof(env) : 1.0;
             }();
-            const double lead_px = std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
+            const double lead_px_raw =
+                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
+            // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
+            static double lead_px_smooth = 0.0;
+            double step = 0.75 * lead_px_raw + 0.25 * lead_px_smooth - lead_px_smooth;
+            step = std::clamp(step, -4.0, 4.0);      // 每帧最多变 4 px
+            lead_px_smooth += step;
+            const double lead_px = lead_px_smooth;
             const double cx_set = cx0 + lead_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
