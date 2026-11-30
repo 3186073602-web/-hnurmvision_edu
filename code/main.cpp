@@ -239,8 +239,17 @@ int main(int argc, char** argv) {
             // 否则伺服中心对准的是“现在的位置”，子弹到的时候目标已经跑了。
             // 横向速度做低通，抑制 PnP 噪声/换板带来的速度尖峰。
             static double v_lat_smooth = 0.0;
+            static double a_lat_smooth = 0.0;
+            static double prev_v_lat = 0.0;
+            static int frames_since_reverse = 999;
             const Eigen::Vector3d v_cam_raw = input->imu_q.inverse() * target->velocity;
+            const Eigen::Vector3d a_cam_raw = input->imu_q.inverse() * target->acceleration;
             v_lat_smooth = 0.88 * v_lat_smooth + 0.12 * v_cam_raw.y();
+            a_lat_smooth = 0.88 * a_lat_smooth + 0.12 * a_cam_raw.y();
+            // 换向检测：端点处速度符号翻转，此时线性外推必然过冲。
+            if (v_lat_smooth * prev_v_lat < 0.0) frames_since_reverse = 0;
+            else ++frames_since_reverse;
+            prev_v_lat = v_lat_smooth;
             Eigen::Vector3d v_cam = v_cam_raw;
             v_cam.y() = v_lat_smooth;
             const double dist = std::max(0.5, target->position.norm());
@@ -253,15 +262,19 @@ int main(int argc, char** argv) {
               const char* env = std::getenv("LEAD_GAIN");
               return env ? std::atof(env) : 0.0;
             }();
-            const double lead_px = std::clamp(lead_gain * (v_cam.y() * lead_s / dist) * fx,
+            // 位移 = v·t + ½a·t²（加速度反向时自动回收），换向后 8 帧内不加提前量。
+            double lead_disp = v_lat_smooth * lead_s + 0.5 * a_lat_smooth * lead_s * lead_s;
+            if (frames_since_reverse < 8) lead_disp = 0.0;
+            // 位移限幅：端点处速度估计滞后会让外推多走一截，限制最大提前位移。
+            lead_disp = std::clamp(lead_disp, -0.15, 0.15);
+            const double lead_px = std::clamp(lead_gain * (lead_disp / dist) * fx,
                                               -80.0, 80.0);
             const double cx_set = cx0 + lead_px;
             if (std::getenv("AIM_LOG") != nullptr) {
               static int lg = 0;
               if (++lg % 30 == 0) {
-                std::fprintf(stderr, "[lead] v_cam=(%.3f,%.3f,%.3f) lead=%.3fs offset_px=%.1f\n",
-                             v_cam.x(), v_cam.y(), v_cam.z(), lead_s,
-                             lead_px);
+                std::fprintf(stderr, "[lead] v_lat=%.3f a_lat=%.3f lead=%.3fs offset_px=%.1f rev=%d\n",
+                             v_lat_smooth, a_lat_smooth, lead_s, lead_px, frames_since_reverse);
               }
             }
             // 比例 + 积分：纯比例跟随匀速目标会留下恒定稳态误差（落后），
@@ -382,8 +395,10 @@ int main(int argc, char** argv) {
           has_pose_error = false;
         }
 
-        const Eigen::Vector3d predicted = target->position + target->velocity * kPredictAhead +
-                                          0.5 * target->acceleration * kPredictAhead * kPredictAhead;
+        Eigen::Vector3d pred_offset = target->velocity * kPredictAhead +
+                                      0.5 * target->acceleration * kPredictAhead * kPredictAhead;
+        if (pred_offset.norm() > 0.15) pred_offset *= 0.15 / pred_offset.norm();
+        const Eigen::Vector3d predicted = target->position + pred_offset;
         // 记录预测时对应的“目标时刻”，到点后再比较误差。
         const double predicted_at_time = now_sec + kPredictAhead;
         predictions.emplace_back(predicted_at_time, predicted);
