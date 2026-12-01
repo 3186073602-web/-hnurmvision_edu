@@ -257,10 +257,13 @@ int main(int argc, char** argv) {
             } else {
               lead_disp = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
             }
-            // 静止判定：横向速度和加速度都很小 → 不做任何提前量，
-            // 避免 PnP 噪声让“静止靶”也一直在预测移动。
+            // 静止判定：横向速度和加速度都很小 → 不做任何提前量。
+            // 另外要求“持续运动”若干帧，单帧噪声不会触发提前量。
+            static int moving_frames = 0;
             const bool is_still = std::abs(v_lat) < 0.15 && std::abs(a_lat) < 0.6;
-            if (is_still) lead_disp = 0.0;
+            if (!is_still && std::abs(v_lat) > 0.25) ++moving_frames;
+            else moving_frames = 0;
+            if (is_still || moving_frames < 8) lead_disp = 0.0;
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             // 与“匀速+常加速”项做连续混合，避免 v·a 过零时公式硬切换。
             const double lead_disp_lin = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
@@ -278,7 +281,7 @@ int main(int argc, char** argv) {
             static double lead_px_smooth = 0.0;
             const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
             double step = std::clamp(tau_px - lead_px_smooth, -4.0, 4.0);
-            if (is_still && std::abs(lead_px_smooth) > 1.0) {
+            if ((is_still || moving_frames < 8) && std::abs(lead_px_smooth) > 1.0) {
               step = std::clamp(-lead_px_smooth, -12.0, 12.0);  // 静止时快速回零
             }
             lead_px_smooth += step;
@@ -305,7 +308,11 @@ int main(int argc, char** argv) {
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
             double dp = pitch_fixed - cmd_pitch;
             (void)cy_ref;
-            dy = std::clamp(dy, -kMaxStep, kMaxStep);
+            // 自适应限幅：误差大（需要快速追上）才用大步长，
+            // 误差小的时候用小步长，避免把 PnP 噪声放大成抖动。
+            const double err_px = std::abs(cx_set - cx);
+            const double step_limit = err_px > 30.0 ? kMaxStep : 0.0087;
+            dy = std::clamp(dy, -step_limit, step_limit);
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
             if (std::abs(dy) > kDeadband) cmd_yaw += dy;
             if (std::abs(dp) > kDeadband) cmd_pitch += dp;
