@@ -297,6 +297,21 @@ int main(int argc, char** argv) {
             // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
             // 减小 yaw 才能把板拉到设定点。
             double dy = kServoGain * (cx_set - cx) / fx;
+            // 角速度前馈：把目标角速度直接加到指令上，不经过误差放大，
+            // 压低稳态滞后又不会像加增益那样左右摆。
+            static double prev_ff_t = 0.0;
+            const double now_ff = std::chrono::duration<double>(
+                input->timestamp.time_since_epoch()).count();
+            const double dt_ff = (prev_ff_t > 0.0)
+                ? std::clamp(now_ff - prev_ff_t, 0.005, 0.1) : 0.033;
+            prev_ff_t = now_ff;
+            static const double ff_gain = [] {
+              const char* env = std::getenv("SERVO_FF");
+              return env ? std::atof(env) : 1.0;
+            }();
+            if (!is_still && std::abs(v_lat) > 0.25) {
+              dy += ff_gain * (v_lat / dist_now) * dt_ff;
+            }
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
