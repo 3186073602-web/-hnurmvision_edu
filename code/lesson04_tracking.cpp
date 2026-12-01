@@ -197,7 +197,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     std::vector<Eigen::Vector3d> candidates;
     if (!solveArmorPose(armor, calibration, camera_xyz, &frontal, &candidates)) continue;
     // 只考虑“正面朝向相机”的板。
-    if (frontal < 0.70) continue;
+    if (frontal < 0.90) continue;
 
     for (const auto& cand : candidates) {
       const Eigen::Vector3d gimbal_xyz =
@@ -206,7 +206,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
       const double distance = world_xyz.norm();
       // 已锁定时优先选“离上一帧位置最近”的解（消除 PnP 二义性跳变）；
       // 未锁定时选离相机最近的解。
-      const double score = tracking ? (world_xyz - state.position).norm() : distance;
+      // 用“相机系下与上一帧 tvec 的距离”做连续性评分，
+      // 比世界系更直接，避免二义性解在两者间切换。
+      const double score = tracking
+          ? (cand - state.last_camera_xyz).norm()
+          : distance;
       if (!found || score < best_score) {
         found = true;
         best_score = score;
@@ -217,13 +221,13 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     }
   }
   // 跳变超过 0.35 m：认为原板丢失，按“离相机最近”重新捕获。
-  if (tracking && found && best_score > 0.35) {
+  if (tracking && found && best_score > 1.0) {  // 只有跳得非常远才重新捕获
     found = false;
     for (const auto& armor : armors) {
       Eigen::Vector3d camera_xyz;
       double frontal = 0.0;
       if (!solveArmorPose(armor, calibration, camera_xyz, &frontal)) continue;
-      if (frontal < 0.70) continue;
+      if (frontal < 0.90) continue;
       const Eigen::Vector3d gimbal_xyz =
           calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
       const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
