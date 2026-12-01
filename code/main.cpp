@@ -290,17 +290,13 @@ int main(int argc, char** argv) {
             if (std::getenv("AIM_LOG") != nullptr) {
               static int lg = 0;
               if (++lg % 30 == 0) {
-                std::fprintf(stderr, "[lead] v=%.3f a=%.3f disp=%.3f px=%.1f err=%.1f\n",
-                             v_lat, a_lat, lead_disp, lead_px, cx_set - cx);
+                std::fprintf(stderr, "[lead] v=%.3f a=%.3f disp=%.3f px=%.1f\n",
+                             v_lat, a_lat, lead_disp, lead_px);
               }
             }
             // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
             // 减小 yaw 才能把板拉到设定点。
-            static int fast_frames = 0;
-            // 移动时用更大的比例增益：P 控制器追匀速目标会保留
-            // 稳态误差 = 角速度 / 增益，0.15 要留约 3.6°（80px）的滞后。
-            const double gain = (fast_frames >= 8) ? 0.45 : kServoGain;
-            double dy = gain * (cx_set - cx) / fx;
+            double dy = kServoGain * (cx_set - cx) / fx;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
@@ -310,6 +306,7 @@ int main(int argc, char** argv) {
             // 误差小的时候保持 15°/s，避免静止靶抖动。
             // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
             // 否则 PnP 噪声会把云台推得来回动。
+            static int fast_frames = 0;
             if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
             else fast_frames = 0;
             const double err_px = std::abs(cx_set - cx);
