@@ -136,8 +136,8 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
     squared += dx * dx + dy * dy;
   }
   const double rmse = std::sqrt(squared / projected.size());
-  // 重投影门限收紧到 3 px：正常解通常在 0.1~0.5 px，超过 3 px 基本是坏解。
-  if (rmse > 3.0) return false;
+  // 重投影门限 8 px：3 px 太严会把有效解误杀，导致状态反复重置、云台抖。
+  if (rmse > 8.0) return false;
 
   camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
   if (candidates != nullptr) {
