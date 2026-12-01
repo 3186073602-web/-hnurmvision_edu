@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
         }
         if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
-          constexpr double kDeadband = 0.0010;  // 0.06°，减小换向时的残余滞后
+          const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动
           constexpr double kServoGain = 0.15;
           const double fx = std::max(1.0, devices.config.camera_matrix[0]);
           const double fy = std::max(1.0, devices.config.camera_matrix[4]);
@@ -304,13 +304,21 @@ int main(int argc, char** argv) {
             (void)cy_ref;
             // 自适应限速：误差大（换向、刚起步）时允许更快转动，
             // 误差小的时候保持 15°/s，避免静止靶抖动。
+            // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
+            // 否则 PnP 噪声会把云台推得来回动。
+            static int fast_frames = 0;
+            if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
+            else fast_frames = 0;
             const double err_px = std::abs(cx_set - cx);
             double step_limit = kMaxStep;            // 0.5°/帧 = 15°/s
-            if (err_px > 25.0) step_limit = 0.021;   // 1.2°/帧 = 36°/s
-            else if (err_px > 10.0) step_limit = 0.013;  // 0.75°/帧 = 22°/s
+            if (fast_frames >= 8) {
+              if (err_px > 25.0) step_limit = 0.021;       // 1.2°/帧 = 36°/s
+              else if (err_px > 10.0) step_limit = 0.013;  // 0.75°/帧 = 22°/s
+            }
             dy = std::clamp(dy, -step_limit, step_limit);
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
-            if (std::abs(dy) > kDeadband) cmd_yaw += dy;
+            const double deadband = fast_frames >= 8 ? 0.0010 : kDeadband;
+            if (std::abs(dy) > deadband) cmd_yaw += dy;
             if (std::abs(dp) > kDeadband) cmd_pitch += dp;
             // 防跑飞：指令与 PnP 解算方位差超过 45° 时重新同步，避免绕圈。
             double diff = solved.yaw - cmd_yaw;
