@@ -13,10 +13,17 @@ namespace {
 // 第三讲的角点已经外扩到整块板，所以直接用板的外沿尺寸。
 // 标定系数：仿真渲染的装甲板比标称 135×55 mm 略大（按 /tf 真值反算约 3.3%），
 // 乘上它可以把 PnP 的距离偏差从 ~9 cm 压到 ~1 cm 量级。
-constexpr double kPlateScale = 1.033;
-constexpr double kSmallHalfWidth = 0.0675 * kPlateScale;
-constexpr double kLargeHalfWidth = 0.1125 * kPlateScale;
-constexpr double kHalfHeight = 0.0275 * kPlateScale;
+// 物理尺寸标定系数：可用环境变量 PLATE_SCALE 覆盖（默认 1.033）。
+double plateScale() {
+  static const double scale = [] {
+    const char* env = std::getenv("PLATE_SCALE");
+    return env ? std::atof(env) : 1.033;
+  }();
+  return scale;
+}
+double smallHalfWidth() { return 0.0675 * plateScale(); }
+double largeHalfWidth() { return 0.1125 * plateScale(); }
+double halfHeight() { return 0.0275 * plateScale(); }
 
 // 超过这个时间还没更新，就认为目标丢失，速度清零。
 constexpr double kMaxTrackGap = 0.5;
@@ -57,6 +64,11 @@ void kalmanStep(double measurement, double dt, double& position, double& velocit
   const Eigen::Vector3d gain = covariance * observation / innovation_var;
   state += gain * (measurement - state(0));
   covariance = (Eigen::Matrix3d::Identity() - gain * observation.transpose()) * covariance;
+  // 数值稳定：强制对称，并把负对角线归零，避免长时间累积后 P 失去正定性。
+  covariance = 0.5 * (covariance + covariance.transpose());
+  for (int i = 0; i < 3; ++i) {
+    if (covariance(i, i) < 0.0) covariance(i, i) = 0.0;
+  }
 
   position = state(0);
   velocity = state(1);
@@ -64,8 +76,8 @@ void kalmanStep(double measurement, double dt, double& position, double& velocit
 }
 
 std::vector<cv::Point3f> armorObjectPoints(bool large) {
-  const double hw = large ? kLargeHalfWidth : kSmallHalfWidth;
-  const double hh = kHalfHeight;
+  const double hw = large ? largeHalfWidth() : smallHalfWidth();
+  const double hh = halfHeight();
   // 与图像角点顺序一致：左上、右上、右下、左下（y 向下为正）。
   return {
       {static_cast<float>(-hw), static_cast<float>(-hh), 0.0F},
@@ -73,10 +85,6 @@ std::vector<cv::Point3f> armorObjectPoints(bool large) {
       {static_cast<float>(hw), static_cast<float>(hh), 0.0F},
       {static_cast<float>(-hw), static_cast<float>(hh), 0.0F},
   };
-}
-
-double secondsBetween(TimePoint a, TimePoint b) {
-  return std::chrono::duration<double>(a - b).count();
 }
 
 // 单块装甲板的 PnP：返回相机系下的平移（板中心）。
@@ -107,6 +115,13 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
   } catch (const cv::Exception&) {
     return false;
   }
+  // LM 之后重新检查数值有效性（求解器可能返回 NaN/Inf）。
+  if (!std::isfinite(tvec[0]) || !std::isfinite(tvec[1]) || !std::isfinite(tvec[2]) ||
+      !std::isfinite(rvec[0]) || !std::isfinite(rvec[1]) || !std::isfinite(rvec[2])) {
+    return false;
+  }
+  if (tvec[2] < 0.2 || tvec[2] > 30.0) return false;
+
   std::vector<cv::Point2f> projected;
   cv::projectPoints(object_points, rvec, tvec, calibration.matrix,
                     calibration.distortion, projected);
@@ -117,7 +132,7 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
     squared += dx * dx + dy * dy;
   }
   const double rmse = std::sqrt(squared / projected.size());
-  if (rmse > 15.0) return false;      // 重投影误差过大，视为坏解
+  if (!std::isfinite(rmse) || rmse > 15.0) return false;  // 非有限或过大都丢弃
 
   camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
   if (candidates != nullptr) {
@@ -183,7 +198,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
       const Eigen::Vector3d gimbal_xyz =
           calibration.camera_to_gimbal * cand + calibration.camera_to_gimbal_translation;
       const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
-      const double distance = world_xyz.norm();
+      // 距离应相对云台原点计算，而不是 map 原点。
+      const double distance = (world_xyz - world_origin).norm();
       // 已锁定时优先选“离上一帧位置最近”的解（消除 PnP 二义性跳变）；
       // 未锁定时选离相机最近的解。
       const double score = tracking ? (world_xyz - state.position).norm() : distance;
@@ -207,7 +223,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
       const Eigen::Vector3d gimbal_xyz =
           calibration.camera_to_gimbal * camera_xyz + calibration.camera_to_gimbal_translation;
       const Eigen::Vector3d world_xyz = imu_q * gimbal_xyz + world_origin;
-      const double distance = world_xyz.norm();
+      // 距离应相对云台原点计算，而不是 map 原点。
+      const double distance = (world_xyz - world_origin).norm();
       if (!found || -frontal < best_distance) {
         found = true;
         best_distance = -frontal;
@@ -247,6 +264,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
         acceleration *= kMaxAccel / acceleration.norm();
       }
     } else {
+      // 时间间隔异常（过小/过大）：按“重新初始化”处理，
+      // 位置直接用本次观测，速度和加速度清零，协方差重置。
+      position = best_position;
+      velocity.setZero();
+      acceleration.setZero();
       for (auto& covariance : state.covariance) {
         covariance = Eigen::Matrix3d::Identity() * 1.0;
       }

@@ -137,12 +137,14 @@ int main(int argc, char** argv) {
     static cv::Point2f aim_px_draw(0.0F, 0.0F);
     static bool has_aim_px = false;
     if (input) {
+      const auto stage_t0 = training::Clock::now();
       const auto armors = training::lesson03_detection(input->image);
       const auto runes = training::lesson03_rune_detection(input->image);
       if (devices.config.display) {
         drawArmors(input->image, armors);
         for (const auto& rune : runes) drawRune(input->image, rune);
       }
+      const auto stage_t1 = training::Clock::now();
       auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
       // 目标方位随云台 yaw 的漂移修正（实测 POS 误差与云台转角成正比）。
@@ -166,6 +168,17 @@ int main(int argc, char** argv) {
       }
       if (corrected) target = corrected;
 
+      const auto stage_t2 = training::Clock::now();
+      if (std::getenv("STAGE_TIMING") != nullptr) {
+        static int st = 0;
+        if (++st % 30 == 0) {
+          const double det_ms =
+              std::chrono::duration<double, std::milli>(stage_t1 - stage_t0).count();
+          const double track_ms =
+              std::chrono::duration<double, std::milli>(stage_t2 - stage_t1).count();
+          std::fprintf(stderr, "[stage] detect=%.2fms track=%.2fms\n", det_ms, track_ms);
+        }
+      }
       if (devices.config.detect_only) {
         // 只检测：不向云台发任何指令，云台保持不动，只画目标框。
         command = training::Command{};
