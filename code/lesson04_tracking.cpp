@@ -25,8 +25,12 @@ constexpr double kMaxTrackGap = 0.5;
 // 过程噪声 q 取“加加速度”谱密度（m²/s⁵），量测噪声 r 取 PnP 位置方差（m²）。
 // 目标按 ±0.5 m / 4 s 正弦平移，加速度约 1.2 m/s²，q 取 4 足够跟上；
 // r 对应约 1.5 cm 的 PnP 抖动。
-constexpr double kProcessNoise = 4.0;
-constexpr double kMeasurementNoise = 1.5e-2 * 1.5e-2;
+// 过程噪声：对 1 m/s 往复（加速度 ~1.2 m/s²）够用；从 4 降到 2，
+// 减少“把测量噪声当加速度”的情况。
+constexpr double kProcessNoise = 2.0;
+// 量测噪声：实测 PnP 位置抖动 2~3 cm（画面中心），原 1.5 cm 偏乐观，
+// 会让滤波器过度相信测量，输出跟着抖。
+constexpr double kMeasurementNoise = 3.0e-2 * 3.0e-2;
 constexpr double kMaxSpeed = 4.0;
 constexpr double kMaxAccel = 8.0;
 
@@ -86,6 +90,21 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
   if (candidates != nullptr) candidates->clear();
   if (!calibration.valid()) return false;
   std::vector<cv::Point2f> image_points(armor.corners.begin(), armor.corners.end());
+  // 角点合法性：四点必须构成凸四边形（叉积同号），否则 PnP 会解出离谱姿态。
+  {
+    double sign = 0.0;
+    bool bad = false;
+    for (int i = 0; i < 4 && !bad; ++i) {
+      const cv::Point2f& a = image_points[i];
+      const cv::Point2f& b = image_points[(i + 1) % 4];
+      const cv::Point2f& c = image_points[(i + 2) % 4];
+      const double cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+      if (std::abs(cross) < 1e-3) { bad = true; break; }
+      if (sign == 0.0) sign = cross;
+      else if (cross * sign < 0.0) bad = true;
+    }
+    if (bad) return false;
+  }
   cv::Vec3d rvec, tvec;
   try {
     // IPPE 专门用于平面四点，比迭代法稳定，且不需要初值。
@@ -117,7 +136,8 @@ bool solveArmorPose(const Armor& armor, const CameraCalibration& calibration,
     squared += dx * dx + dy * dy;
   }
   const double rmse = std::sqrt(squared / projected.size());
-  if (rmse > 15.0) return false;      // 重投影误差过大，视为坏解
+  // 重投影门限收紧到 3 px：正常解通常在 0.1~0.5 px，超过 3 px 基本是坏解。
+  if (rmse > 3.0) return false;
 
   camera_xyz = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);
   if (candidates != nullptr) {

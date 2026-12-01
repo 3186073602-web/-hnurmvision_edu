@@ -376,6 +376,14 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.z());
       }
 
+      if (std::getenv("POS_LOG") != nullptr && target) {
+        static int pos_log = 0;
+        if (++pos_log % 5 == 0) {
+          std::fprintf(stderr, "[pos] %.4f %.4f %.4f\n",
+                       target->position.x(), target->position.y(), target->position.z());
+        }
+      }
+
       if (std::getenv("AIM_LOG") != nullptr) {
         static int aim_log = 0;
         if (++aim_log % 30 == 0) {
