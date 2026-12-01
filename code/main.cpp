@@ -296,6 +296,9 @@ int main(int argc, char** argv) {
             }
             // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
             // 减小 yaw 才能把板拉到设定点。
+            static int fast_frames = 0;
+            if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
+            else fast_frames = 0;
             double dy = kServoGain * (cx_set - cx) / fx;
             // 角速度前馈：把目标角速度直接加到指令上，不经过误差放大，
             // 压低稳态滞后又不会像加增益那样左右摆。
@@ -309,7 +312,7 @@ int main(int argc, char** argv) {
               const char* env = std::getenv("SERVO_FF");
               return env ? std::atof(env) : 1.0;
             }();
-            if (!is_still && std::abs(v_lat) > 0.25) {
+            if (fast_frames >= 8) {  // 持续运动才加前馈
               dy += ff_gain * (v_lat / dist_now) * dt_ff;
             }
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
@@ -321,7 +324,6 @@ int main(int argc, char** argv) {
             // 误差小的时候保持 15°/s，避免静止靶抖动。
             // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
             // 否则 PnP 噪声会把云台推得来回动。
-            static int fast_frames = 0;
             if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
             else fast_frames = 0;
             const double err_px = std::abs(cx_set - cx);
