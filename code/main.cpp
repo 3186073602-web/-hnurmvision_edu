@@ -317,6 +317,27 @@ int main(int argc, char** argv) {
             }
             dy = std::clamp(dy, -step_limit, step_limit);
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
+            // 目标角速度前馈（纯图像）：用像素运动速度换算角速度，
+            // 不依赖 PnP 世界坐标，因此不会和方位修正互相耦合。
+            static double prev_cx_ff = 0.0, prev_t_ff = 0.0;
+            const double now_ff = std::chrono::duration<double>(
+                input->timestamp.time_since_epoch()).count();
+            double dcx = 0.0;
+            if (prev_t_ff > 0.0) {
+              const double dt_ff = std::clamp(now_ff - prev_t_ff, 0.005, 0.1);
+              dcx = (cx - prev_cx_ff) / dt_ff;  // px/s
+            }
+            prev_cx_ff = cx;
+            prev_t_ff = now_ff;
+            static const double ff_gain = [] {
+              const char* env = std::getenv("SERVO_FF");
+              return env ? std::atof(env) : 0.6;
+            }();
+            // 只有明显运动（>40 px/s）才加前馈；静止时噪声不触发。
+            if (std::abs(dcx) > 40.0) {
+              dy += std::clamp(-ff_gain * (dcx / fx), -0.012, 0.012);
+            }
+
             const double deadband = fast_frames >= 8 ? 0.0010 : kDeadband;
             if (std::abs(dy) > deadband) cmd_yaw += dy;
             if (std::abs(dp) > kDeadband) cmd_pitch += dp;
