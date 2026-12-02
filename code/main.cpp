@@ -245,9 +245,15 @@ int main(int argc, char** argv) {
             v_lat = 0.8 * v_lat + 0.2 * v_cam.y();
             a_lat = 0.8 * a_lat + 0.2 * a_cam.y();
             const double dist_now = std::max(0.5, target->position.norm());
+            // 伺服本身是一阶滞后：增益 0.15、30 fps 时时间常数约 1/(0.15×30) ≈ 0.22 s。
+            // 这段滞后不算在“飞行时间”里，必须单独补，否则永远慢半拍。
+            static const double servo_lag = [] {
+              const char* env = std::getenv("SERVO_LAG");
+              return env ? std::atof(env) : 0.15;
+            }();
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
-                dist_now / std::max(1.0, input->bullet_speed), 0.02, 0.6);
+                dist_now / std::max(1.0, input->bullet_speed) + servo_lag, 0.02, 0.8);
             // 谐波（正弦）预测：假定目标横向往复周期已知（默认 4 s）。
             // 旋转中心 c 由 a = -ω²(p-c) 反推，预测式天然在端点折返：
             //   p(t) = c + (p-c)·cos(ωt) + v·sin(ωt)/ω
