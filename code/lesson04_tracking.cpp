@@ -164,7 +164,8 @@ bool solveArmorPosition(const Armor& armor,
     const double gyaw = std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / kPi;
     const Eigen::Vector3d gp = Eigen::Vector3d(x, y, z);
     (void)gp;
-    std::fprintf(stderr, "[raw] g=%.3f t=(%.4f,%.4f,%.4f)\n", gyaw, x, y, z);
+    std::fprintf(stderr, "[raw] q=(%.6f,%.6f,%.6f,%.6f) t=(%.4f,%.4f,%.4f)\n",
+                 imu_q.w(), imu_q.x(), imu_q.y(), imu_q.z(), x, y, z);
   }
   const Eigen::Vector3d position_gimbal =
       calibration.camera_to_gimbal * position_camera +
