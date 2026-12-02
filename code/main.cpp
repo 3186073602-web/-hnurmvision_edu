@@ -166,6 +166,19 @@ int main(int argc, char** argv) {
       }
       if (corrected) target = corrected;
 
+      // 固定 yaw 偏置：补偿相机→云台外参的残余误差（固定角 -90 命中、PnP 却是 -88.9）。
+      if (target && devices.config.pnp_yaw_trim_deg != 0.0) {
+        const double ang = devices.config.pnp_yaw_trim_deg * training::kPi / 180.0;
+        const double c = std::cos(ang), s_ = std::sin(ang);
+        Eigen::Matrix3d rz;
+        rz << c, -s_, 0, s_, c, 0, 0, 0, 1;
+        training::Target t = *target;
+        t.position = rz * target->position;
+        t.velocity = rz * target->velocity;
+        t.acceleration = rz * target->acceleration;
+        target = t;
+      }
+
       if (devices.config.detect_only) {
         // 只检测：不向云台发任何指令，云台保持不动，只画目标框。
         command = training::Command{};
@@ -313,9 +326,9 @@ int main(int argc, char** argv) {
             }
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
-              // 实测最优：1.1（DPS 31%，流畅）；0 时略落后。
+              // 实测（三轮平均）：1.3 约 33.5%，1.5 约 30.8%，1.1 约 24%。
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.1;
+              return env ? std::atof(env) : 1.3;
             }();
             const double lead_px_raw =
                 std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
@@ -352,7 +365,8 @@ int main(int argc, char** argv) {
             const double omega_ff =
                 (fast_frames >= 8) ? (v_lat / dist_now) * ff_gain : 0.0;
 
-            const double cx_set = cx0 - lead_px;
+            // 相机在枪管右侧 6 cm：为让枪口对准板，板应停在中心左侧约 25 px。
+            const double cx_set = cx0 - devices.config.bore_offset_px - lead_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
@@ -401,9 +415,7 @@ int main(int argc, char** argv) {
             if (dy < 0.02 && dp < 0.02) ++stable_frames; else stable_frames = 0;
             if (stable_frames >= 8) {  // 连续 8 帧几乎不动 → 定住
               latched = true;
-              // 锁存用 PnP 解出的枪口方位（solved.yaw）的中位数：
-              // 图像居中会受相机与枪管视差影响（约 1.5°），PnP 方位才是真正该打的方向。
-              latched_yaw = solved.yaw;
+              latched_yaw = cmd_yaw;
               latched_pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
             }
           } else {
@@ -412,7 +424,7 @@ int main(int argc, char** argv) {
         }
         if (latched && is_static) {
           command.control = true;
-          command.yaw = latched_yaw;
+          command.yaw = latched_yaw + devices.config.aim_yaw_trim_deg * training::kPi / 180.0;
           command.pitch = latched_pitch;
           if (devices.config.allow_fire) command.shoot = true;
           lost_frames = 0;
