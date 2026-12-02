@@ -261,6 +261,16 @@ int main(int argc, char** argv) {
               const char* env = std::getenv("EGO_COMP");
               return env ? std::atof(env) : 0.0;
             }();
+            // 速度域标定：静止靶时 v_测量 ≈ k·(ω×p)，可回归出 k。
+            static int vel_log = 0;
+            if (std::getenv("VEL_LOG") != nullptr && ++vel_log % 2 == 0) {
+              const Eigen::Matrix3d Rq = input->imu_q.toRotationMatrix();
+              const Eigen::Vector3d w_world = Rq * omega_body;
+              const Eigen::Vector3d w_cross_p = w_world.cross(target->position);
+              std::fprintf(stderr, "[vel] v=(%.4f,%.4f,%.4f) wxp=(%.4f,%.4f,%.4f)\n",
+                           target->velocity.x(), target->velocity.y(), target->velocity.z(),
+                           w_cross_p.x(), w_cross_p.y(), w_cross_p.z());
+            }
             const Eigen::Vector3d v_ego = ego_comp * omega_body.cross(target->position);
             const Eigen::Vector3d v_true = target->velocity + v_ego;
 
