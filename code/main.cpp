@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
         for (const auto& rune : runes) drawRune(input->image, rune);
       }
       auto target = training::lesson04_tracking(
-          armors, input->timestamp, input->imu_q, input->gimbal_origin, calibration, tracking);
+          armors, input->timestamp, input->imu_q, calibration, tracking);
       // 目标方位随云台 yaw 的漂移修正（实测 POS 误差与云台转角成正比）。
       std::optional<training::Target> corrected;
       if (target && devices.config.target_yaw_err_gain != 0.0) {
@@ -253,13 +253,15 @@ int main(int argc, char** argv) {
             //   p(t) = c + (p-c)·cos(ωt) + v·sin(ωt)/ω
             double lead_disp = 0.0;
             const bool is_still = std::abs(v_lat) < 0.15 && std::abs(a_lat) < 0.6;
-            // 需要“持续运动 + 加速度合理”才启用谐波预测，
-            // 避免起步瞬间的加速度噪声把预测甩出去。
-            static int harm_frames = 0;
-            const bool moving = !is_still && std::abs(v_lat) > 0.25 &&
-                                target->acceleration.norm() < 2.0;
-            if (moving) ++harm_frames; else harm_frames = 0;
-            if (harm_frames >= 8) {
+            // 谐波预测的启用带“迟滞”：一旦认为在动就保持，
+            // 只有连续 20 帧几乎静止才关闭，避免走走停停。
+            static bool harm_active = false;
+            static int still_frames = 0;
+            const bool moving_now = std::abs(v_lat) > 0.20;
+            const bool quiet_now = std::abs(v_lat) < 0.10 && std::abs(a_lat) < 0.4;
+            if (moving_now) { harm_active = true; still_frames = 0; }
+            else if (quiet_now && ++still_frames > 20) harm_active = false;
+            if (harm_active && target->acceleration.norm() < 3.0) {
               static const double period = [] {
                 const char* env = std::getenv("TARGET_PERIOD");
                 return env ? std::atof(env) : 4.0;
@@ -408,6 +410,14 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.z());
       }
 
+      if (std::getenv("CMD_LOG") != nullptr) {
+        static int cmd_log = 0;
+        if (++cmd_log % 5 == 0) {
+          std::fprintf(stderr, "[cmd] %.2f %.2f\n",
+                       command.yaw * 180.0 / training::kPi,
+                       command.pitch * 180.0 / training::kPi);
+        }
+      }
       if (std::getenv("POS_LOG") != nullptr && target) {
         static int pos_log = 0;
         if (++pos_log % 5 == 0) {
