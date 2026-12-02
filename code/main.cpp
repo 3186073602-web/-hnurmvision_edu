@@ -248,22 +248,33 @@ int main(int argc, char** argv) {
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
                 dist_now / std::max(1.0, input->bullet_speed), 0.02, 0.6);
+            // 谐波（正弦）预测：假定目标横向往复周期已知（默认 4 s）。
+            // 旋转中心 c 由 a = -ω²(p-c) 反推，预测式天然在端点折返：
+            //   p(t) = c + (p-c)·cos(ωt) + v·sin(ωt)/ω
             double lead_disp = 0.0;
-            if (v_lat * a_lat < 0.0) {  // 正在减速
-              const double tau = std::min(lead_s, std::abs(v_lat) / std::max(1e-2, std::abs(a_lat)));
-              lead_disp = v_lat * tau + 0.5 * a_lat * tau * tau;
-            } else {
-              lead_disp = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
-            }
-            // 静止判定：横向速度和加速度都很小 → 不做任何提前量，
-            // 避免 PnP 噪声让“静止靶”也一直在预测移动。
             const bool is_still = std::abs(v_lat) < 0.15 && std::abs(a_lat) < 0.6;
-            if (is_still) lead_disp = 0.0;
-            lead_disp = std::clamp(lead_disp, -0.15, 0.15);
-            // 与“匀速+常加速”项做连续混合，避免 v·a 过零时公式硬切换。
-            const double lead_disp_lin = v_lat * lead_s + 0.5 * a_lat * lead_s * lead_s;
-            const double blend = 0.5;  // 两式各占一半，过渡连续
-            lead_disp = blend * lead_disp + (1.0 - blend) * lead_disp_lin;
+            // 需要“持续运动 + 加速度合理”才启用谐波预测，
+            // 避免起步瞬间的加速度噪声把预测甩出去。
+            static int harm_frames = 0;
+            const bool moving = !is_still && std::abs(v_lat) > 0.25 &&
+                                target->acceleration.norm() < 2.0;
+            if (moving) ++harm_frames; else harm_frames = 0;
+            if (harm_frames >= 8) {
+              static const double period = [] {
+                const char* env = std::getenv("TARGET_PERIOD");
+                return env ? std::atof(env) : 4.0;
+              }();
+              const double w = 2.0 * training::kPi / std::max(0.5, period);
+              const Eigen::Vector3d p = target->position;
+              const Eigen::Vector3d vel = target->velocity;
+              const Eigen::Vector3d acc = target->acceleration;
+              const Eigen::Vector3d center = p + acc / (w * w);
+              const double t = lead_s;
+              const Eigen::Vector3d disp_world =
+                  (p - center) * (std::cos(w * t) - 1.0) + vel * (std::sin(w * t) / w);
+              const Eigen::Vector3d disp_gimbal = input->imu_q.inverse() * disp_world;
+              lead_disp = disp_gimbal.y();  // 横向（云台系 y，左正）
+            }
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
               const char* env = std::getenv("LEAD_GAIN");
