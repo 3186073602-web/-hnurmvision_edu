@@ -183,221 +183,51 @@ int main(int argc, char** argv) {
         command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
         command.shoot = devices.config.allow_fire;
       } else if (target) {
-        // 瞄准点 = 与蓝框完全一致的预测点：p + v·lead + ½a·lead²，
-        // lead 用真实提前时间（处理延迟 + 飞行时间）。弹道只在这个点上解抬枪角。
+        // 谐波预测 + 直接绝对角：不再用图像伺服，避免走走停停。
         const double dt1_aim =
             std::chrono::duration<double>(training::Clock::now() - input->timestamp).count();
-        const double dist_aim = target->position.norm();
-        const double tf_aim = input->bullet_speed > 1.0 ? dist_aim / input->bullet_speed : 0.0;
+        const double dist_aim = std::max(0.3, target->position.norm());
+        const double tf_aim = dist_aim / std::max(1.0, input->bullet_speed);
         const double lead_aim = std::clamp(dt1_aim + tf_aim, 0.02, 0.6);
+        static const double period = [] {
+          const char* env = std::getenv("TARGET_PERIOD");
+          return env ? std::atof(env) : 4.0;
+        }();
+        const double w = 2.0 * training::kPi / std::max(0.5, period);
+        const Eigen::Vector3d p = target->position;
+        const Eigen::Vector3d vel = target->velocity;
+        const Eigen::Vector3d acc = target->acceleration;
+        Eigen::Vector3d predicted;
+        if (vel.norm() > 0.3) {
+          const Eigen::Vector3d center = p + acc / (w * w);
+          predicted = center + (p - center) * std::cos(w * lead_aim) +
+                      vel * (std::sin(w * lead_aim) / w);
+        } else {
+          predicted = p + vel * lead_aim + 0.5 * acc * lead_aim * lead_aim;
+        }
+        // 预测位移限幅：避免滤波启动瞬间的异常值把云台甩走。
+        Eigen::Vector3d pred_off = predicted - p;
+        if (pred_off.norm() > 0.30) pred_off *= 0.30 / pred_off.norm();
+        predicted = p + pred_off;
         training::Target aim_target = *target;
-        aim_target.position = target->position + target->velocity * lead_aim +
-                              0.5 * target->acceleration * lead_aim * lead_aim;
-        aim_point_draw = aim_target.position;
-        has_aim_point = true;
+        aim_target.position = predicted;
         aim_target.velocity.setZero();
         aim_target.acceleration.setZero();
-
-        // 静止靶：算出的角度收敛后“定住”，不再跟着每帧噪声动。
-        // 只有目标明显移动（速度 > 0.3 m/s）或丢失超过 0.5 s 才重新解算。
-        static bool latched = false;
-        static double latched_yaw = 0.0, latched_pitch = 0.0;
-        static int stable_frames = 0;
-        static int lost_frames = 0;
-        static double prev_yaw = 0.0, prev_pitch = 0.0;
-
-        const bool is_static = target->velocity.norm() < 0.3;
-        const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
-
-        // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
-        static double cmd_yaw = 0.0, cmd_pitch = 0.0;
-        static bool has_cmd = false;
-        static double last_dist = 0.0;
-        bool dist_jump = false;
-        {
-          const double d = target->position.norm();
-          if (last_dist > 0.5 && std::abs(d - last_dist) / last_dist > 0.15) dist_jump = true;
-          last_dist = d;
-        }
-        if (solved.control && !dist_jump) {
-          constexpr double kMaxStep = 0.0087;   // 0.5°/帧
-          const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动
-          constexpr double kServoGain = 0.15;
-          const double fx = std::max(1.0, devices.config.camera_matrix[0]);
-          const double fy = std::max(1.0, devices.config.camera_matrix[4]);
-          const double cx0 = devices.config.camera_matrix[2];
-          const double cy_ref = devices.config.camera_matrix[5] + 60.0;  // 命中时板略低于中心
-          // 用“当前云台姿态 + 图像偏差”做伺服：不依赖 PnP 的世界坐标，
-          // 因此不会出现“算出的方位比画面偏十几度”的问题。
-          if (!has_cmd) {
-            cmd_yaw = solved.yaw;
-            cmd_pitch = solved.pitch;
-            has_cmd = true;
-          } else if (!armors.empty()) {
-            const cv::Rect2f box = cv::boundingRect(armors.front().corners);
-            const double cx = box.x + box.width * 0.5;
-            const double cy = box.y + box.height * 0.5;
-            // 预测前馈：停止距离模型。
-            // 若在提前时间内目标会减速到零，就预测停在停止点，而不是越过它。
-            static double v_lat = 0.0, a_lat = 0.0;
-            const Eigen::Vector3d v_cam = input->imu_q.inverse() * target->velocity;
-            const Eigen::Vector3d a_cam = input->imu_q.inverse() * target->acceleration;
-            v_lat = 0.8 * v_lat + 0.2 * v_cam.y();
-            a_lat = 0.8 * a_lat + 0.2 * a_cam.y();
-            const double dist_now = std::max(0.5, target->position.norm());
-            const double lead_s = std::clamp(
-                std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
-                dist_now / std::max(1.0, input->bullet_speed), 0.02, 0.6);
-            // 谐波（正弦）预测：假定目标横向往复周期已知（默认 4 s）。
-            // 旋转中心 c 由 a = -ω²(p-c) 反推，预测式天然在端点折返：
-            //   p(t) = c + (p-c)·cos(ωt) + v·sin(ωt)/ω
-            double lead_disp = 0.0;
-            const bool is_still = std::abs(v_lat) < 0.15 && std::abs(a_lat) < 0.6;
-            // 谐波预测的启用带“迟滞”：一旦认为在动就保持，
-            // 只有连续 20 帧几乎静止才关闭，避免走走停停。
-            static bool harm_active = false;
-            static int still_frames = 0;
-            const bool moving_now = std::abs(v_lat) > 0.20;
-            const bool quiet_now = std::abs(v_lat) < 0.10 && std::abs(a_lat) < 0.4;
-            if (moving_now) { harm_active = true; still_frames = 0; }
-            else if (quiet_now && ++still_frames > 20) harm_active = false;
-            if (harm_active && target->acceleration.norm() < 3.0) {
-              static const double period = [] {
-                const char* env = std::getenv("TARGET_PERIOD");
-                return env ? std::atof(env) : 4.0;
-              }();
-              const double w = 2.0 * training::kPi / std::max(0.5, period);
-              const Eigen::Vector3d p = target->position;
-              const Eigen::Vector3d vel = target->velocity;
-              const Eigen::Vector3d acc = target->acceleration;
-              const Eigen::Vector3d center = p + acc / (w * w);
-              const double t = lead_s;
-              const Eigen::Vector3d disp_world =
-                  (p - center) * (std::cos(w * t) - 1.0) + vel * (std::sin(w * t) / w);
-              const Eigen::Vector3d disp_gimbal = input->imu_q.inverse() * disp_world;
-              lead_disp = disp_gimbal.y();  // 横向（云台系 y，左正）
-            }
-            lead_disp = std::clamp(lead_disp, -0.15, 0.15);
-            static const double lead_gain = [] {
-              const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.0;
-            }();
-            const double lead_px_raw =
-                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
-            // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
-            static double lead_px_smooth = 0.0;
-            const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
-            double step = std::clamp(tau_px - lead_px_smooth, -4.0, 4.0);
-            if (is_still && std::abs(lead_px_smooth) > 1.0) {
-              step = std::clamp(-lead_px_smooth, -12.0, 12.0);  // 静止时快速回零
-            }
-            lead_px_smooth += step;
-            const double lead_px = lead_px_smooth;
-            // 提前量的方向：目标向左移动时，镜头要往左多转一点，
-            // 当前板应出现在画面偏右处 → 设定点在中心右侧。
-            // 实测黄点落在板后方，说明符号需取反。
-            const double cx_set = cx0 - lead_px;
-            aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
-                                      static_cast<float>(cy));
-            has_aim_px = true;
-            if (std::getenv("AIM_LOG") != nullptr) {
-              static int lg = 0;
-              if (++lg % 30 == 0) {
-                std::fprintf(stderr, "[lead] v=%.3f a=%.3f disp=%.3f px=%.1f\n",
-                             v_lat, a_lat, lead_disp, lead_px);
-              }
-            }
-            // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
-            // 减小 yaw 才能把板拉到设定点。
-            double dy = kServoGain * (cx_set - cx) / fx;
-            // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
-            // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
-            const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
-            double dp = pitch_fixed - cmd_pitch;
-            (void)cy_ref;
-            // 自适应限速：误差大（换向、刚起步）时允许更快转动，
-            // 误差小的时候保持 15°/s，避免静止靶抖动。
-            // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
-            // 否则 PnP 噪声会把云台推得来回动。
-            static int fast_frames = 0;
-            if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
-            else fast_frames = 0;
-            const double err_px = std::abs(cx_set - cx);
-            double step_limit = kMaxStep;            // 0.5°/帧 = 15°/s
-            if (fast_frames >= 8) {
-              if (err_px > 25.0) step_limit = 0.021;       // 1.2°/帧 = 36°/s
-              else if (err_px > 10.0) step_limit = 0.013;  // 0.75°/帧 = 22°/s
-            }
-            dy = std::clamp(dy, -step_limit, step_limit);
-            dp = std::clamp(dp, -kMaxStep, kMaxStep);
-            // 目标角速度前馈（纯图像）：用像素运动速度换算角速度，
-            // 不依赖 PnP 世界坐标，因此不会和方位修正互相耦合。
-            static double prev_cx_ff = 0.0, prev_t_ff = 0.0;
-            const double now_ff = std::chrono::duration<double>(
-                input->timestamp.time_since_epoch()).count();
-            double dcx = 0.0;
-            if (prev_t_ff > 0.0) {
-              const double dt_ff = std::clamp(now_ff - prev_t_ff, 0.005, 0.1);
-              dcx = (cx - prev_cx_ff) / dt_ff;  // px/s
-            }
-            prev_cx_ff = cx;
-            prev_t_ff = now_ff;
-            static const double ff_gain = [] {
-              const char* env = std::getenv("SERVO_FF");
-              return env ? std::atof(env) : 0.6;
-            }();
-            // 只有明显运动（>40 px/s）才加前馈；静止时噪声不触发。
-            if (std::abs(dcx) > 40.0) {
-              dy += std::clamp(-ff_gain * (dcx / fx), -0.012, 0.012);
-            }
-
-            const double deadband = fast_frames >= 8 ? 0.0010 : kDeadband;
-            if (std::abs(dy) > deadband) cmd_yaw += dy;
-            if (std::abs(dp) > kDeadband) cmd_pitch += dp;
-            // 防跑飞：指令与 PnP 解算方位差超过 45° 时重新同步，避免绕圈。
-            double diff = solved.yaw - cmd_yaw;
-            while (diff > M_PI) diff -= 2 * M_PI;
-            while (diff < -M_PI) diff += 2 * M_PI;
-            if (std::abs(diff) > 0.785) cmd_yaw = solved.yaw;
-          }
-        }
-
-        if (!latched && solved.control && !dist_jump) {
-          if (is_static) {
-            const double dy = std::abs(solved.yaw - prev_yaw);
-            const double dp = std::abs(solved.pitch - prev_pitch);
-            if (dy < 0.005 && dp < 0.005) ++stable_frames; else stable_frames = 0;
-            if (stable_frames >= 15) {  // 连续 15 帧（≈0.5 s）几乎不动 → 定住
-              latched = true;
-              latched_yaw = solved.yaw;
-              latched_pitch = solved.pitch;
-            }
-          } else {
-            stable_frames = 0;
-          }
-        }
-        if (latched && is_static) {
-          command.control = true;
-          command.yaw = latched_yaw;
-          command.pitch = latched_pitch;
-          if (devices.config.allow_fire) command.shoot = true;
-          lost_frames = 0;
-        } else if (solved.control) {
-          latched = false;
-          command.control = true;
-          command.yaw = cmd_yaw;      // 用限幅后的指令
-          command.pitch = cmd_pitch;
-          if (devices.config.allow_fire) command.shoot = true;
-          prev_yaw = solved.yaw;
-          prev_pitch = solved.pitch;
-        } else {
-          latched = false;
-          has_cmd = false;
-          command = solved;
-        }
-        // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
+        aim_point_draw = predicted;
+        has_aim_point = true;
+        has_aim_px = false;
+        const auto solved =
+            training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
+        command = solved;
         if (command.control && devices.config.allow_fire) command.shoot = true;
-
+      } else {
+        // 丢失目标：慢速左右扫描搜索，避免云台停在看不到靶的位置。
+        static double search_phase = 0.0;
+        search_phase += 0.015;
+        command.control = true;
+        command.shoot = false;
+        command.yaw = -training::kPi * 0.5 + 0.35 * std::sin(search_phase);  // ±20°
+        command.pitch = 27.0 * training::kPi / 180.0;
       }
 
       if (std::getenv("CALIB_LOG") != nullptr && target && !armors.empty()) {

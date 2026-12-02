@@ -120,6 +120,12 @@ bool solveArmorPosition(const Armor& armor,
       return false;
     }
   }
+  if (std::getenv("DEBUG_L4") != nullptr) {
+    static int sp = 0;
+    if (++sp % 20 == 0) {
+      std::fprintf(stderr, "[pnp] solved=%d\n", static_cast<int>(solved));
+    }
+  }
   if (!solved || tvec.total() < 3) return false;
 
   const double x = tvec.at<double>(0);
@@ -420,6 +426,14 @@ std::optional<Target> lesson04_tracking(
     return target;
   }
 
+  if (std::getenv("DEBUG_L4") != nullptr) {
+    static int dbg = 0;
+    if (++dbg % 30 == 0) {
+      std::fprintf(stderr, "[l4] n=%zu locked=%d vis=%d miss=%d hasm=%d\n", armors.size(),
+                   static_cast<int>(state.locked), state.visible_frames, state.missing_frames,
+                   static_cast<int>(state.has_measurement));
+    }
+  }
   const bool tracking =
       state.has_measurement && state.filter_initialized;
 
