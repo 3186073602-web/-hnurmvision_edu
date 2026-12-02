@@ -459,7 +459,7 @@ std::optional<Target> lesson04_tracking(
   
   static int filter_frame_counter = 0;
   ++filter_frame_counter;
-  constexpr int kFilterUpdateStride = 2;
+  constexpr int kFilterUpdateStride = 2;  // 每帧都更新：测量更多，输出更平滑
   if (state.locked &&
       filter_frame_counter % kFilterUpdateStride != 0) {
     coast(state, timestamp);

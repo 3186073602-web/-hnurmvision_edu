@@ -398,6 +398,14 @@ int main(int argc, char** argv) {
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
         if (command.control && devices.config.allow_fire) command.shoot = true;
 
+      } else {
+        // 丢失目标：慢速左右扫描，自动找回视野里的靶车。
+        static double search_phase = 0.0;
+        search_phase += 0.015;
+        command.control = true;
+        command.shoot = false;
+        command.yaw = -training::kPi * 0.5 + 0.70 * std::sin(search_phase);  // ±40°
+        command.pitch = 27.0 * training::kPi / 180.0;
       }
 
       if (std::getenv("CALIB_LOG") != nullptr && target && !armors.empty()) {
