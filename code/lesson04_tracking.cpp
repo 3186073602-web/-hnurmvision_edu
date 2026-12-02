@@ -104,9 +104,32 @@ bool solveArmorPosition(const Armor& armor,
   cv::Mat tvec;
   bool solved = false;
   try {
-    solved = cv::solvePnP(object_points, image_points,
-                          calibration.matrix, calibration.distortion,
-                          rvec, tvec, false, cv::SOLVEPNP_IPPE);
+    // 平面四点有两个解，按“与上一帧最接近”选，避免解来回翻导致角度跳变。
+    std::vector<cv::Mat> rvecs, tvecs;
+    const int n = cv::solvePnPGeneric(object_points, image_points,
+                                      calibration.matrix, calibration.distortion,
+                                      rvecs, tvecs, false, cv::SOLVEPNP_IPPE);
+    if (n > 0) {
+      static cv::Vec3d last_t(0, 0, 0);
+      static bool has_last = false;
+      int best = 0;
+      double best_d = 1e18;
+      for (int i = 0; i < n; ++i) {
+        if (tvecs[i].total() < 3) continue;
+        const cv::Vec3d t(tvecs[i].at<double>(0), tvecs[i].at<double>(1),
+                          tvecs[i].at<double>(2));
+        if (t[2] <= 0.0) continue;
+        const double d = has_last ? cv::norm(t - last_t) : t[2];
+        if (d < best_d) { best_d = d; best = i; }
+      }
+      if (best_d < 1e18) {
+        rvec = rvecs[best];
+        tvec = tvecs[best];
+        last_t = cv::Vec3d(tvec.at<double>(0), tvec.at<double>(1), tvec.at<double>(2));
+        has_last = true;
+        solved = true;
+      }
+    }
   } catch (const cv::Exception&) {
     solved = false;
   }
@@ -136,6 +159,13 @@ bool solveArmorPosition(const Armor& armor,
     return false;
 
   const Eigen::Vector3d position_camera(x, y, z);
+  if (std::getenv("RAW_LOG") != nullptr) {
+    const Eigen::Matrix3d rot = imu_q.toRotationMatrix();
+    const double gyaw = std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / kPi;
+    const Eigen::Vector3d gp = Eigen::Vector3d(x, y, z);
+    (void)gp;
+    std::fprintf(stderr, "[raw] g=%.3f t=(%.4f,%.4f,%.4f)\n", gyaw, x, y, z);
+  }
   const Eigen::Vector3d position_gimbal =
       calibration.camera_to_gimbal * position_camera +
       calibration.camera_to_gimbal_translation;
