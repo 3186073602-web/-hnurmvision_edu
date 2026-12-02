@@ -166,53 +166,6 @@ int main(int argc, char** argv) {
       }
       if (corrected) target = corrected;
 
-      // ==== 在线估计目标往复周期（自相关法）====
-      // 默认关闭：实测在线估计会收敛到 3.6~3.7 s（真值 4.0），
-      // 收益不稳定，故保留环境变量 ADAPT_PERIOD=1 开启。
-      static const bool adapt_period = std::getenv("ADAPT_PERIOD") != nullptr;
-      if (adapt_period && target) {
-        static std::deque<std::pair<double, double>> lat_hist;
-        const double tnow = std::chrono::duration<double>(
-            input->timestamp.time_since_epoch()).count();
-        const Eigen::Vector3d rel_g = input->imu_q.inverse() * target->position;
-        lat_hist.emplace_back(tnow, rel_g.y());
-        while (!lat_hist.empty() && tnow - lat_hist.front().first > 8.0) lat_hist.pop_front();
-        if (lat_hist.size() > 120) {
-          // 自相关估计周期：比过零点更抗噪声，也不受云台耦合造成的额外过零影响。
-          const std::size_t n = lat_hist.size();
-          double mean = 0.0;
-          for (const auto& kv : lat_hist) mean += kv.second;
-          mean /= static_cast<double>(n);
-          std::vector<double> y(n);
-          for (std::size_t k = 0; k < n; ++k) y[k] = lat_hist[k].second - mean;
-          const double dt = (lat_hist.back().first - lat_hist.front().first) /
-                            static_cast<double>(n - 1);
-          int best_lag = 0;
-          double best_corr = -1e18;
-          const int min_lag = static_cast<int>(0.8 / std::max(1e-3, dt));
-          const int max_lag = std::min(static_cast<int>(n / 2), static_cast<int>(6.5 / std::max(1e-3, dt)));
-          for (int lag = min_lag; lag < max_lag; ++lag) {
-            double c = 0.0;
-            for (std::size_t k = 0; k + lag < n; ++k) c += y[k] * y[k + lag];
-            if (c > best_corr) { best_corr = c; best_lag = lag; }
-          }
-          static double period_est = 4.0;
-          if (best_lag > 0) {
-            const double p = best_lag * dt;
-            if (p > 1.5 && p < 7.0) {
-              period_est = 0.8 * period_est + 0.2 * p;
-              training::setTargetPeriod(period_est);
-              if (std::getenv("PER_LOG") != nullptr) {
-                static int pl = 0;
-                if (++pl % 30 == 0) {
-                  std::fprintf(stderr, "[per] est=%.2fs raw=%.2fs n=%zu\n", period_est, p, n);
-                }
-              }
-            }
-          }
-        }
-      }
-
       // 固定 yaw 偏置：补偿相机→云台外参的残余误差（固定角 -90 命中、PnP 却是 -88.9）。
       if (target && devices.config.pnp_yaw_trim_deg != 0.0) {
         const double ang = devices.config.pnp_yaw_trim_deg * training::kPi / 180.0;
@@ -234,8 +187,8 @@ int main(int argc, char** argv) {
         phase += 0.02;
         command.control = true;
         command.shoot = false;
-        command.yaw = -training::kPi * 0.5 + 0.14 * std::sin(phase * 0.9);   // ±8°
-        command.pitch = 25.0 * training::kPi / 180.0 + 0.09 * std::sin(phase * 0.6);  // ±5°
+        command.yaw = -training::kPi * 0.5 + 0.10 * std::sin(phase * 0.9);   // ±6°
+        command.pitch = 27.5 * training::kPi / 180.0;
       } else if (devices.config.static_fixed_aim) {
         // 固定角：不算任何东西，直接发配置里的 yaw/pitch（静止靶保底）。
         command.control = true;
@@ -286,10 +239,7 @@ int main(int argc, char** argv) {
         if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
           const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动
-          static const double kServoGain = [] {
-            const char* env = std::getenv("SERVO_GAIN");
-            return env ? std::atof(env) : 0.15;
-          }();
+          constexpr double kServoGain = 0.15;
           const double fx = std::max(1.0, devices.config.camera_matrix[0]);
           const double fy = std::max(1.0, devices.config.camera_matrix[4]);
           const double cx0 = devices.config.camera_matrix[2];
@@ -359,8 +309,11 @@ int main(int argc, char** argv) {
             if (moving_now) { harm_active = true; still_frames = 0; }
             else if (quiet_now && ++still_frames > 20) harm_active = false;
             if (harm_active && target->acceleration.norm() < 3.0) {
-              const double w = 2.0 * training::kPi /
-                               std::max(0.5, training::targetPeriod());
+              static const double period = [] {
+                const char* env = std::getenv("TARGET_PERIOD");
+                return env ? std::atof(env) : 4.0;
+              }();
+              const double w = 2.0 * training::kPi / std::max(0.5, period);
               const Eigen::Vector3d p = target->position;
               const Eigen::Vector3d vel = target->velocity;
               const Eigen::Vector3d acc = target->acceleration;
@@ -378,19 +331,11 @@ int main(int argc, char** argv) {
               return env ? std::atof(env) : 1.3;
             }();
             const double lead_px_raw =
-                std::clamp(lead_gain * (lead_disp / dist_now) * fx,
-                           -[] { const char* e = std::getenv("LEAD_CLAMP");
-                                 return e ? std::atof(e) : 80.0; }(),
-                            [] { const char* e = std::getenv("LEAD_CLAMP");
-                                 return e ? std::atof(e) : 80.0; }());
+                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
             // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
             static double lead_px_smooth = 0.0;
             const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
-            static const double lead_step = [] {
-              const char* e = std::getenv("LEAD_STEP");
-              return e ? std::atof(e) : 4.0;
-            }();
-            double step = std::clamp(tau_px - lead_px_smooth, -lead_step, lead_step);
+            double step = std::clamp(tau_px - lead_px_smooth, -4.0, 4.0);
             if (is_still && std::abs(lead_px_smooth) > 1.0) {
               step = std::clamp(-lead_px_smooth, -12.0, 12.0);  // 静止时快速回零
             }
@@ -513,6 +458,15 @@ int main(int argc, char** argv) {
         command.pitch = 27.0 * training::kPi / 180.0;
       }
 
+      if (std::getenv("CALIB2_LOG") != nullptr && target) {
+        // 采集：PnP 相机系位置 + 同一块板的真值（云台系）
+        const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
+        if (const auto gt = training::io::nearestArmorInGimbal(hint)) {
+          const Eigen::Vector3d tc = training::lastCameraXyz();
+          std::fprintf(stderr, "[calib2] tc=(%.4f,%.4f,%.4f) gt=(%.4f,%.4f,%.4f)\n",
+                       tc.x(), tc.y(), tc.z(), gt->x(), gt->y(), gt->z());
+        }
+      }
       if (std::getenv("CALIB_LOG") != nullptr && target && !armors.empty()) {
         const Eigen::Quaterniond& q = input->imu_q;
         std::fprintf(stderr,

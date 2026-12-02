@@ -13,12 +13,10 @@ struct Rune {
   double confidence = 0;
 };
 std::vector<Rune> lesson03_rune_detection(const cv::Mat& image);
-// 在线估计的目标往复周期（秒），供谐波滤波与预测使用。
-void setTargetPeriod(double period_sec);
-double targetPeriod();
-
 std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     TimePoint timestamp, const Eigen::Quaterniond& imu_q,
     const CameraCalibration& calibration, TrackingState& state);
 Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed);
+// 标定用：最近一次 PnP 的相机系平移。
+Eigen::Vector3d lastCameraXyz();
 }  // namespace training
