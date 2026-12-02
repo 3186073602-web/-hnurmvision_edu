@@ -240,7 +240,31 @@ int main(int argc, char** argv) {
             // 预测前馈：停止距离模型。
             // 若在提前时间内目标会减速到零，就预测停在停止点，而不是越过它。
             static double v_lat = 0.0, a_lat = 0.0;
-            const Eigen::Vector3d v_cam = input->imu_q.inverse() * target->velocity;
+            // 扣除相机自身转动带来的“视在速度”：
+            // 相机以 ω 转动时，静止目标的测量速度 ≈ −ω × p，
+            // 因此 v_真 = v_测量 + ω × p。
+            static Eigen::Quaterniond prev_q = Eigen::Quaterniond::Identity();
+            static bool has_prev_q = false;
+            static double prev_q_t = 0.0;
+            const double now_q = std::chrono::duration<double>(
+                input->timestamp.time_since_epoch()).count();
+            Eigen::Vector3d omega_body = Eigen::Vector3d::Zero();
+            if (has_prev_q && now_q > prev_q_t + 1e-4) {
+              const Eigen::Quaterniond dq = prev_q.conjugate() * input->imu_q;
+              Eigen::AngleAxisd aa(dq);
+              omega_body = aa.axis() * (aa.angle() / (now_q - prev_q_t));
+            }
+            prev_q = input->imu_q;
+            prev_q_t = now_q;
+            has_prev_q = true;
+            static const double ego_comp = [] {
+              const char* env = std::getenv("EGO_COMP");
+              return env ? std::atof(env) : 0.0;
+            }();
+            const Eigen::Vector3d v_ego = ego_comp * omega_body.cross(target->position);
+            const Eigen::Vector3d v_true = target->velocity + v_ego;
+
+            const Eigen::Vector3d v_cam = input->imu_q.inverse() * v_true;
             const Eigen::Vector3d a_cam = input->imu_q.inverse() * target->acceleration;
             v_lat = 0.8 * v_lat + 0.2 * v_cam.y();
             a_lat = 0.8 * a_lat + 0.2 * a_cam.y();
@@ -286,7 +310,7 @@ int main(int argc, char** argv) {
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 1.0;
+              return env ? std::atof(env) : 0.0;
             }();
             const double lead_px_raw =
                 std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
@@ -317,7 +341,7 @@ int main(int argc, char** argv) {
             prev_ff_t = now_ff;
             static const double ff_gain = [] {
               const char* env = std::getenv("SERVO_FF");
-              return env ? std::atof(env) : 1.0;
+              return env ? std::atof(env) : 0.0;
             }();
             // 只有确实在运动时才前馈；静止靶的残余速度噪声不参与。
             const double omega_ff =
