@@ -33,9 +33,9 @@ constexpr double kHitRateResetPeriod = 2.3;
 constexpr double kInitialPositionVariance = 0.01;
 constexpr double kInitialVelocityVariance = 1.0;
 constexpr double kInitialCenterVariance = 1.0;
-constexpr double kAssociationGate = 0.8;
+constexpr double kAssociationGate = 0.35;  // 收紧：板间距 0.1~0.3 m，避免换板
 constexpr double kAssociationGateGrowth = 0.25;
-constexpr double kMaxAssociationGate = 2.5;
+constexpr double kMaxAssociationGate = 1.0;
 constexpr double kImageFallbackRadius = 120.0;
 
 using FilterState = Eigen::Matrix<double, 9, 1>;
@@ -78,7 +78,7 @@ double secondsBetween(TimePoint begin, TimePoint end) {
 bool solveArmorPosition(const Armor& armor,
                         const CameraCalibration& calibration,
                         const Eigen::Quaterniond& imu_q,
-                        Eigen::Vector3d& position) {
+                        Eigen::Vector3d& position, double* frontal = nullptr) {
   if (calibration.matrix.empty() || calibration.matrix.rows != 3 ||
       calibration.matrix.cols != 3)
     return false;
@@ -89,14 +89,11 @@ bool solveArmorPosition(const Armor& armor,
   const double half_height = 0.5 * kArmorHeight;
 
   const std::vector<cv::Point3f> object_points = {
-      {static_cast<float>(-half_width), static_cast<float>(half_height),
-       0.0f},
-      {static_cast<float>(half_width), static_cast<float>(half_height),
-       0.0f},
-      {static_cast<float>(half_width), static_cast<float>(-half_height),
-       0.0f},
-      {static_cast<float>(-half_width), static_cast<float>(-half_height),
-       0.0f}};
+      // 与检测角点顺序一致：左上、右上、右下、左下（图像 y 向下为正）
+      {static_cast<float>(-half_width), static_cast<float>(-half_height), 0.0f},
+      {static_cast<float>(half_width), static_cast<float>(-half_height), 0.0f},
+      {static_cast<float>(half_width), static_cast<float>(half_height), 0.0f},
+      {static_cast<float>(-half_width), static_cast<float>(half_height), 0.0f}};
   const std::vector<cv::Point2f> image_points(armor.corners.begin(),
                                                armor.corners.end());
 
@@ -104,9 +101,32 @@ bool solveArmorPosition(const Armor& armor,
   cv::Mat tvec;
   bool solved = false;
   try {
-    solved = cv::solvePnP(object_points, image_points,
-                          calibration.matrix, calibration.distortion,
-                          rvec, tvec, false, cv::SOLVEPNP_IPPE);
+    // 平面四点有两个解，按“与上一帧最接近”选，避免解来回翻导致角度跳变。
+    std::vector<cv::Mat> rvecs, tvecs;
+    const int n = cv::solvePnPGeneric(object_points, image_points,
+                                      calibration.matrix, calibration.distortion,
+                                      rvecs, tvecs, false, cv::SOLVEPNP_IPPE);
+    if (n > 0) {
+      static cv::Vec3d last_t(0, 0, 0);
+      static bool has_last = false;
+      int best = 0;
+      double best_d = 1e18;
+      for (int i = 0; i < n; ++i) {
+        if (tvecs[i].total() < 3) continue;
+        const cv::Vec3d t(tvecs[i].at<double>(0), tvecs[i].at<double>(1),
+                          tvecs[i].at<double>(2));
+        if (t[2] <= 0.0) continue;
+        const double d = has_last ? cv::norm(t - last_t) : t[2];
+        if (d < best_d) { best_d = d; best = i; }
+      }
+      if (best_d < 1e18) {
+        rvec = rvecs[best];
+        tvec = tvecs[best];
+        last_t = cv::Vec3d(tvec.at<double>(0), tvec.at<double>(1), tvec.at<double>(2));
+        has_last = true;
+        solved = true;
+      }
+    }
   } catch (const cv::Exception&) {
     solved = false;
   }
@@ -120,6 +140,12 @@ bool solveArmorPosition(const Armor& armor,
       return false;
     }
   }
+  if (std::getenv("DEBUG_L4") != nullptr) {
+    static int sp = 0;
+    if (++sp % 20 == 0) {
+      std::fprintf(stderr, "[pnp] solved=%d\n", static_cast<int>(solved));
+    }
+  }
   if (!solved || tvec.total() < 3) return false;
 
   const double x = tvec.at<double>(0);
@@ -129,11 +155,60 @@ bool solveArmorPosition(const Armor& armor,
       z <= 0.0)
     return false;
 
+  if (frontal != nullptr) {
+    cv::Mat Rcv;
+    cv::Rodrigues(rvec, Rcv);
+    const cv::Vec3d normal(Rcv.at<double>(0, 2), Rcv.at<double>(1, 2),
+                           Rcv.at<double>(2, 2));
+    const cv::Vec3d ray(x, y, z);
+    *frontal = std::abs(normal.dot(ray) / std::max(1e-6, cv::norm(ray)));
+    if (std::getenv("RAW_LOG") != nullptr) {
+      static int fc = 0;
+      if (++fc % 20 == 0) {
+        std::fprintf(stderr, "[fr] val=%.3f n=(%.2f,%.2f,%.2f)\n", *frontal,
+                     normal[0], normal[1], normal[2]);
+      }
+    }
+  }
+
+  const Eigen::Vector3d camera_xyz_tmp(x, y, z);
   const Eigen::Vector3d position_camera(x, y, z);
+  if (std::getenv("RAW_LOG") != nullptr) {
+    const Eigen::Matrix3d rot = imu_q.toRotationMatrix();
+    const double gyaw = std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / kPi;
+    const Eigen::Vector3d gp = Eigen::Vector3d(x, y, z);
+    (void)gp;
+    std::fprintf(stderr, "[raw] q=(%.6f,%.6f,%.6f,%.6f) t=(%.4f,%.4f,%.4f)\n",
+                 imu_q.w(), imu_q.x(), imu_q.y(), imu_q.z(), x, y, z);
+  }
   const Eigen::Vector3d position_gimbal =
       calibration.camera_to_gimbal * position_camera +
       calibration.camera_to_gimbal_translation;
-  position = imu_q * position_gimbal;
+  Eigen::Vector3d position_world = imu_q * position_gimbal;
+
+  // 云台转角引起的方位漂移在“进入滤波之前”就修掉，
+  // 否则滤波器会把自转学成目标速度（实测速度噪声 0.7 m/s）。
+  static const double yaw_err_gain = [] {
+    const char* env = std::getenv("TARGET_YAW_ERR_GAIN");
+    return env ? std::atof(env) : 0.65;
+  }();
+  static const double yaw_ref = [] {
+    const char* env = std::getenv("TARGET_YAW_REF");
+    return env ? std::atof(env) : -90.0;
+  }();
+  if (yaw_err_gain != 0.0) {
+    const Eigen::Matrix3d rot = imu_q.toRotationMatrix();
+    const double yaw_now = std::atan2(rot(1, 0), rot(0, 0));
+    double dyaw = yaw_now - yaw_ref * kPi / 180.0;
+    while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
+    while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
+    const double ang = -yaw_err_gain * dyaw;
+    const double c = std::cos(ang), s_ = std::sin(ang);
+    Eigen::Matrix3d rz;
+    rz << c, -s_, 0, s_, c, 0, 0, 0, 1;
+    position_world = rz * position_world;
+  }
+  position = position_world;
   return position.allFinite();
 }
 
@@ -408,7 +483,7 @@ std::optional<Target> lesson04_tracking(
   
   static int filter_frame_counter = 0;
   ++filter_frame_counter;
-  constexpr int kFilterUpdateStride = 2;
+  constexpr int kFilterUpdateStride = 2;  // 每帧都更新：测量更多，输出更平滑
   if (state.locked &&
       filter_frame_counter % kFilterUpdateStride != 0) {
     coast(state, timestamp);
@@ -420,6 +495,14 @@ std::optional<Target> lesson04_tracking(
     return target;
   }
 
+  if (std::getenv("DEBUG_L4") != nullptr) {
+    static int dbg = 0;
+    if (++dbg % 30 == 0) {
+      std::fprintf(stderr, "[l4] n=%zu locked=%d vis=%d miss=%d hasm=%d\n", armors.size(),
+                   static_cast<int>(state.locked), state.visible_frames, state.missing_frames,
+                   static_cast<int>(state.has_measurement));
+    }
+  }
   const bool tracking =
       state.has_measurement && state.filter_initialized;
 
@@ -438,9 +521,12 @@ std::optional<Target> lesson04_tracking(
     double best_distance = gate;
     for (const auto& candidate : armors) {
       Eigen::Vector3d candidate_position;
+      double fr = 0.0;
       if (!solveArmorPosition(candidate, calibration, imu_q,
-                              candidate_position))
+                              candidate_position, &fr))
         continue;
+      // 侧板（法线与视线夹角大）不参与关联，避免正板/侧板来回切换。
+      if (fr < 0.30) continue;
       const double distance = (candidate_position - predicted).norm();
       if (distance < best_distance) {
         best_distance = distance;
@@ -521,7 +607,8 @@ std::optional<Target> lesson04_tracking(
   } else {
     armor = closestArmor(armors, calibration);
     if (armor == nullptr) return std::nullopt;
-    if (!solveArmorPosition(*armor, calibration, imu_q, measured)) {
+    double fr0 = 0.0;
+    if (!solveArmorPosition(*armor, calibration, imu_q, measured, &fr0) || fr0 < 0.30) {
       updateDebugCenter(state, imu_q, calibration);
       return std::nullopt;
     }
