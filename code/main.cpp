@@ -206,7 +206,11 @@ int main(int argc, char** argv) {
         static int lost_frames = 0;
         static double prev_yaw = 0.0, prev_pitch = 0.0;
 
-        const bool is_static = target->velocity.norm() < 0.3;
+        // 静止判定用平滑速度：单帧噪声约 0.4 m/s，直接用会让锁存永远不触发，
+        // 云台就一直停在“图像居中”位置（有 ~1.5° 的视差偏差）→ 打不中。
+        static double v_static_smooth = 0.0;
+        v_static_smooth = 0.9 * v_static_smooth + 0.1 * target->velocity.norm();
+        const bool is_static = v_static_smooth < 0.25;
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
@@ -394,11 +398,13 @@ int main(int argc, char** argv) {
           if (is_static) {
             const double dy = std::abs(solved.yaw - prev_yaw);
             const double dp = std::abs(solved.pitch - prev_pitch);
-            if (dy < 0.005 && dp < 0.005) ++stable_frames; else stable_frames = 0;
-            if (stable_frames >= 15) {  // 连续 15 帧（≈0.5 s）几乎不动 → 定住
+            if (dy < 0.02 && dp < 0.02) ++stable_frames; else stable_frames = 0;
+            if (stable_frames >= 8) {  // 连续 8 帧几乎不动 → 定住
               latched = true;
+              // 锁存用 PnP 解出的枪口方位（solved.yaw）的中位数：
+              // 图像居中会受相机与枪管视差影响（约 1.5°），PnP 方位才是真正该打的方向。
               latched_yaw = solved.yaw;
-              latched_pitch = solved.pitch;
+              latched_pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
             }
           } else {
             stable_frames = 0;
