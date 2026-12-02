@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
             // 这段滞后不算在“飞行时间”里，必须单独补，否则永远慢半拍。
             static const double servo_lag = [] {
               const char* env = std::getenv("SERVO_LAG");
-              return env ? std::atof(env) : 0.15;
+              return env ? std::atof(env) : 0.20;
             }();
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
@@ -302,6 +302,27 @@ int main(int argc, char** argv) {
             // 提前量的方向：目标向左移动时，镜头要往左多转一点，
             // 当前板应出现在画面偏右处 → 设定点在中心右侧。
             // 实测黄点落在板后方，说明符号需取反。
+            static int fast_frames = 0;
+            if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
+            else fast_frames = 0;
+
+            // 角速度前馈：cmd += ω_target·dt。
+            // 让云台以“目标的速度”转动，而不是等误差出现再追；
+            // 伺服只负责修正残差，因此能保持相对静止。
+            static double prev_ff_t = 0.0;
+            const double now_ff = std::chrono::duration<double>(
+                input->timestamp.time_since_epoch()).count();
+            double dt_ff = 0.033;
+            if (prev_ff_t > 0.0) dt_ff = std::clamp(now_ff - prev_ff_t, 0.005, 0.1);
+            prev_ff_t = now_ff;
+            static const double ff_gain = [] {
+              const char* env = std::getenv("SERVO_FF");
+              return env ? std::atof(env) : 1.0;
+            }();
+            // 只有确实在运动时才前馈；静止靶的残余速度噪声不参与。
+            const double omega_ff =
+                (fast_frames >= 8) ? (v_lat / dist_now) * ff_gain : 0.0;
+
             const double cx_set = cx0 - lead_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
@@ -315,7 +336,7 @@ int main(int argc, char** argv) {
             }
             // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
             // 减小 yaw 才能把板拉到设定点。
-            double dy = kServoGain * (cx_set - cx) / fx;
+            double dy = kServoGain * (cx_set - cx) / fx + omega_ff * dt_ff;
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
@@ -325,9 +346,6 @@ int main(int argc, char** argv) {
             // 误差小的时候保持 15°/s，避免静止靶抖动。
             // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
             // 否则 PnP 噪声会把云台推得来回动。
-            static int fast_frames = 0;
-            if (!is_still && std::abs(v_lat) > 0.25) ++fast_frames;
-            else fast_frames = 0;
             const double err_px = std::abs(cx_set - cx);
             double step_limit = kMaxStep;            // 0.5°/帧 = 15°/s
             if (fast_frames >= 8) {
@@ -336,27 +354,6 @@ int main(int argc, char** argv) {
             }
             dy = std::clamp(dy, -step_limit, step_limit);
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
-            // 目标角速度前馈（纯图像）：用像素运动速度换算角速度，
-            // 不依赖 PnP 世界坐标，因此不会和方位修正互相耦合。
-            static double prev_cx_ff = 0.0, prev_t_ff = 0.0;
-            const double now_ff = std::chrono::duration<double>(
-                input->timestamp.time_since_epoch()).count();
-            double dcx = 0.0;
-            if (prev_t_ff > 0.0) {
-              const double dt_ff = std::clamp(now_ff - prev_t_ff, 0.005, 0.1);
-              dcx = (cx - prev_cx_ff) / dt_ff;  // px/s
-            }
-            prev_cx_ff = cx;
-            prev_t_ff = now_ff;
-            static const double ff_gain = [] {
-              const char* env = std::getenv("SERVO_FF");
-              return env ? std::atof(env) : 0.6;
-            }();
-            // 只有明显运动（>40 px/s）才加前馈；静止时噪声不触发。
-            if (std::abs(dcx) > 40.0) {
-              dy += std::clamp(-ff_gain * (dcx / fx), -0.012, 0.012);
-            }
-
             const double deadband = fast_frames >= 8 ? 0.0010 : kDeadband;
             if (std::abs(dy) > deadband) cmd_yaw += dy;
             if (std::abs(dp) > kDeadband) cmd_pitch += dp;
