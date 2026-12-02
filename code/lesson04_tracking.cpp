@@ -17,8 +17,10 @@ constexpr double kArmorHeight = 0.125;
 constexpr double kLargeArmorWidth = 0.225;
 
 
-constexpr double kTargetPeriod = 4.0;  
-constexpr double kTargetOmega = 2.0 * kPi / kTargetPeriod;
+// 目标往复周期：默认 4 s，可被 main 在线估计后覆盖（setTargetPeriod）。
+double g_target_period = 4.0;
+double targetOmega() { return 2.0 * kPi / std::max(0.5, g_target_period); }
+
 constexpr double kMaxVelocityDt = 0.30;
 constexpr double kMaxCoastDt = 0.50;
 constexpr double kMaxSpeed = 8.0;
@@ -146,10 +148,10 @@ void clampVelocity(FilterState& filter_state) {
 Eigen::Vector3d harmonicPredict(const Eigen::Vector3d& position,
                                 const Eigen::Vector3d& velocity,
                                 const Eigen::Vector3d& center, double dt) {
-  const double c = std::cos(kTargetOmega * dt);
-  const double s = std::sin(kTargetOmega * dt);
+  const double c = std::cos(targetOmega() * dt);
+  const double s = std::sin(targetOmega() * dt);
   return center + (position - center) * c +
-         velocity * (s / kTargetOmega);
+         velocity * (s / targetOmega());
 }
 
 void resetFilter(TrackingState& state, const Eigen::Vector3d& position) {
@@ -170,11 +172,11 @@ void resetFilter(TrackingState& state, const Eigen::Vector3d& position) {
 void predictFilter(TrackingState& state, double dt) {
   if (!state.filter_initialized || !(dt > 0.0)) return;
 
-  const double c = std::cos(kTargetOmega * dt);
-  const double s = std::sin(kTargetOmega * dt);
-  const double b = s / kTargetOmega;
+  const double c = std::cos(targetOmega() * dt);
+  const double s = std::sin(targetOmega() * dt);
+  const double b = s / targetOmega();
   const double cc = 1.0 - c;
-  const double e = kTargetOmega * s;
+  const double e = targetOmega() * s;
 
   FilterCovariance transition = FilterCovariance::Identity();
   for (int axis = 0; axis < 3; ++axis) {
@@ -229,7 +231,7 @@ void syncState(TrackingState& state) {
   state.velocity = state.filter_state.segment<3>(3);
   state.center = state.filter_state.tail<3>();
   state.acceleration =
-      -(kTargetOmega * kTargetOmega) * (state.position - state.center);
+      -(targetOmega() * targetOmega()) * (state.position - state.center);
   if (state.acceleration.norm() > kMaxAcceleration)
     state.acceleration =
         state.acceleration.normalized() * kMaxAcceleration;
@@ -344,7 +346,14 @@ void updateDebugCenter(TrackingState& state,
   }
 }
 
-}  
+}
+
+void setTargetPeriod(double period_sec) {
+  if (period_sec > 0.8 && period_sec < 12.0) g_target_period = period_sec;
+}
+
+double targetPeriod() { return g_target_period; }
+
 std::optional<Target> lesson04_tracking(
     const std::vector<Armor>& armors, TimePoint timestamp,
     const Eigen::Quaterniond& imu_q,

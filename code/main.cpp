@@ -166,6 +166,53 @@ int main(int argc, char** argv) {
       }
       if (corrected) target = corrected;
 
+      // ==== 在线估计目标往复周期（自相关法）====
+      // 默认关闭：实测在线估计会收敛到 3.6~3.7 s（真值 4.0），
+      // 收益不稳定，故保留环境变量 ADAPT_PERIOD=1 开启。
+      static const bool adapt_period = std::getenv("ADAPT_PERIOD") != nullptr;
+      if (adapt_period && target) {
+        static std::deque<std::pair<double, double>> lat_hist;
+        const double tnow = std::chrono::duration<double>(
+            input->timestamp.time_since_epoch()).count();
+        const Eigen::Vector3d rel_g = input->imu_q.inverse() * target->position;
+        lat_hist.emplace_back(tnow, rel_g.y());
+        while (!lat_hist.empty() && tnow - lat_hist.front().first > 8.0) lat_hist.pop_front();
+        if (lat_hist.size() > 120) {
+          // 自相关估计周期：比过零点更抗噪声，也不受云台耦合造成的额外过零影响。
+          const std::size_t n = lat_hist.size();
+          double mean = 0.0;
+          for (const auto& kv : lat_hist) mean += kv.second;
+          mean /= static_cast<double>(n);
+          std::vector<double> y(n);
+          for (std::size_t k = 0; k < n; ++k) y[k] = lat_hist[k].second - mean;
+          const double dt = (lat_hist.back().first - lat_hist.front().first) /
+                            static_cast<double>(n - 1);
+          int best_lag = 0;
+          double best_corr = -1e18;
+          const int min_lag = static_cast<int>(0.8 / std::max(1e-3, dt));
+          const int max_lag = std::min(static_cast<int>(n / 2), static_cast<int>(6.5 / std::max(1e-3, dt)));
+          for (int lag = min_lag; lag < max_lag; ++lag) {
+            double c = 0.0;
+            for (std::size_t k = 0; k + lag < n; ++k) c += y[k] * y[k + lag];
+            if (c > best_corr) { best_corr = c; best_lag = lag; }
+          }
+          static double period_est = 4.0;
+          if (best_lag > 0) {
+            const double p = best_lag * dt;
+            if (p > 1.5 && p < 7.0) {
+              period_est = 0.8 * period_est + 0.2 * p;
+              training::setTargetPeriod(period_est);
+              if (std::getenv("PER_LOG") != nullptr) {
+                static int pl = 0;
+                if (++pl % 30 == 0) {
+                  std::fprintf(stderr, "[per] est=%.2fs raw=%.2fs n=%zu\n", period_est, p, n);
+                }
+              }
+            }
+          }
+        }
+      }
+
       // 固定 yaw 偏置：补偿相机→云台外参的残余误差（固定角 -90 命中、PnP 却是 -88.9）。
       if (target && devices.config.pnp_yaw_trim_deg != 0.0) {
         const double ang = devices.config.pnp_yaw_trim_deg * training::kPi / 180.0;
@@ -312,11 +359,8 @@ int main(int argc, char** argv) {
             if (moving_now) { harm_active = true; still_frames = 0; }
             else if (quiet_now && ++still_frames > 20) harm_active = false;
             if (harm_active && target->acceleration.norm() < 3.0) {
-              static const double period = [] {
-                const char* env = std::getenv("TARGET_PERIOD");
-                return env ? std::atof(env) : 4.0;
-              }();
-              const double w = 2.0 * training::kPi / std::max(0.5, period);
+              const double w = 2.0 * training::kPi /
+                               std::max(0.5, training::targetPeriod());
               const Eigen::Vector3d p = target->position;
               const Eigen::Vector3d vel = target->velocity;
               const Eigen::Vector3d acc = target->acceleration;
