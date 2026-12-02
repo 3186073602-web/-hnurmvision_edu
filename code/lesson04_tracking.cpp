@@ -33,9 +33,9 @@ constexpr double kHitRateResetPeriod = 2.3;
 constexpr double kInitialPositionVariance = 0.01;
 constexpr double kInitialVelocityVariance = 1.0;
 constexpr double kInitialCenterVariance = 1.0;
-constexpr double kAssociationGate = 0.8;
+constexpr double kAssociationGate = 0.35;  // 收紧：板间距 0.1~0.3 m，避免换板
 constexpr double kAssociationGateGrowth = 0.25;
-constexpr double kMaxAssociationGate = 2.5;
+constexpr double kMaxAssociationGate = 1.0;
 constexpr double kImageFallbackRadius = 120.0;
 
 using FilterState = Eigen::Matrix<double, 9, 1>;
@@ -78,7 +78,7 @@ double secondsBetween(TimePoint begin, TimePoint end) {
 bool solveArmorPosition(const Armor& armor,
                         const CameraCalibration& calibration,
                         const Eigen::Quaterniond& imu_q,
-                        Eigen::Vector3d& position) {
+                        Eigen::Vector3d& position, double* frontal = nullptr) {
   if (calibration.matrix.empty() || calibration.matrix.rows != 3 ||
       calibration.matrix.cols != 3)
     return false;
@@ -89,14 +89,11 @@ bool solveArmorPosition(const Armor& armor,
   const double half_height = 0.5 * kArmorHeight;
 
   const std::vector<cv::Point3f> object_points = {
-      {static_cast<float>(-half_width), static_cast<float>(half_height),
-       0.0f},
-      {static_cast<float>(half_width), static_cast<float>(half_height),
-       0.0f},
-      {static_cast<float>(half_width), static_cast<float>(-half_height),
-       0.0f},
-      {static_cast<float>(-half_width), static_cast<float>(-half_height),
-       0.0f}};
+      // 与检测角点顺序一致：左上、右上、右下、左下（图像 y 向下为正）
+      {static_cast<float>(-half_width), static_cast<float>(-half_height), 0.0f},
+      {static_cast<float>(half_width), static_cast<float>(-half_height), 0.0f},
+      {static_cast<float>(half_width), static_cast<float>(half_height), 0.0f},
+      {static_cast<float>(-half_width), static_cast<float>(half_height), 0.0f}};
   const std::vector<cv::Point2f> image_points(armor.corners.begin(),
                                                armor.corners.end());
 
@@ -158,6 +155,23 @@ bool solveArmorPosition(const Armor& armor,
       z <= 0.0)
     return false;
 
+  if (frontal != nullptr) {
+    cv::Mat Rcv;
+    cv::Rodrigues(rvec, Rcv);
+    const cv::Vec3d normal(Rcv.at<double>(0, 2), Rcv.at<double>(1, 2),
+                           Rcv.at<double>(2, 2));
+    const cv::Vec3d ray(x, y, z);
+    *frontal = std::abs(normal.dot(ray) / std::max(1e-6, cv::norm(ray)));
+    if (std::getenv("RAW_LOG") != nullptr) {
+      static int fc = 0;
+      if (++fc % 20 == 0) {
+        std::fprintf(stderr, "[fr] val=%.3f n=(%.2f,%.2f,%.2f)\n", *frontal,
+                     normal[0], normal[1], normal[2]);
+      }
+    }
+  }
+
+  const Eigen::Vector3d camera_xyz_tmp(x, y, z);
   const Eigen::Vector3d position_camera(x, y, z);
   if (std::getenv("RAW_LOG") != nullptr) {
     const Eigen::Matrix3d rot = imu_q.toRotationMatrix();
@@ -483,9 +497,12 @@ std::optional<Target> lesson04_tracking(
     double best_distance = gate;
     for (const auto& candidate : armors) {
       Eigen::Vector3d candidate_position;
+      double fr = 0.0;
       if (!solveArmorPosition(candidate, calibration, imu_q,
-                              candidate_position))
+                              candidate_position, &fr))
         continue;
+      // 侧板（法线与视线夹角大）不参与关联，避免正板/侧板来回切换。
+      if (fr < 0.30) continue;
       const double distance = (candidate_position - predicted).norm();
       if (distance < best_distance) {
         best_distance = distance;
@@ -566,7 +583,8 @@ std::optional<Target> lesson04_tracking(
   } else {
     armor = closestArmor(armors, calibration);
     if (armor == nullptr) return std::nullopt;
-    if (!solveArmorPosition(*armor, calibration, imu_q, measured)) {
+    double fr0 = 0.0;
+    if (!solveArmorPosition(*armor, calibration, imu_q, measured, &fr0) || fr0 < 0.30) {
       updateDebugCenter(state, imu_q, calibration);
       return std::nullopt;
     }
