@@ -239,7 +239,10 @@ int main(int argc, char** argv) {
         if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
           const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动
-          constexpr double kServoGain = 0.15;
+          static const double kServoGain = [] {
+            const char* env = std::getenv("SERVO_GAIN");
+            return env ? std::atof(env) : 0.15;
+          }();
           const double fx = std::max(1.0, devices.config.camera_matrix[0]);
           const double fy = std::max(1.0, devices.config.camera_matrix[4]);
           const double cx0 = devices.config.camera_matrix[2];
@@ -331,11 +334,19 @@ int main(int argc, char** argv) {
               return env ? std::atof(env) : 1.3;
             }();
             const double lead_px_raw =
-                std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
+                std::clamp(lead_gain * (lead_disp / dist_now) * fx,
+                           -[] { const char* e = std::getenv("LEAD_CLAMP");
+                                 return e ? std::atof(e) : 80.0; }(),
+                            [] { const char* e = std::getenv("LEAD_CLAMP");
+                                 return e ? std::atof(e) : 80.0; }());
             // 输出平滑 + 每帧限速：抑制加速度噪声和换板带来的突变。
             static double lead_px_smooth = 0.0;
             const double tau_px = 0.75 * lead_px_raw + 0.25 * lead_px_smooth;
-            double step = std::clamp(tau_px - lead_px_smooth, -4.0, 4.0);
+            static const double lead_step = [] {
+              const char* e = std::getenv("LEAD_STEP");
+              return e ? std::atof(e) : 4.0;
+            }();
+            double step = std::clamp(tau_px - lead_px_smooth, -lead_step, lead_step);
             if (is_still && std::abs(lead_px_smooth) > 1.0) {
               step = std::clamp(-lead_px_smooth, -12.0, 12.0);  // 静止时快速回零
             }
