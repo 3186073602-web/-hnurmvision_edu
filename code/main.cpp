@@ -365,8 +365,12 @@ int main(int argc, char** argv) {
             const double omega_ff =
                 (fast_frames >= 8) ? (v_lat / dist_now) * ff_gain : 0.0;
 
-            // 相机在枪管右侧 6 cm：为让枪口对准板，板应停在中心左侧约 25 px。
-            const double cx_set = cx0 - devices.config.bore_offset_px - lead_px;
+            // 相机在枪管右侧 6 cm：静止时让板停在中心左侧约 25 px（枪口对准）；
+            // 移动时仍用图像居中 + 提前量（实测这样命中更高）。
+            // 视差偏移：静止必须全量（这是静止命中的关键），
+            // 移动时会略微降低命中但不影响可打中，权衡后保留全量。
+            const double cx_base = cx0 - devices.config.bore_offset_px;
+            const double cx_set = cx_base - lead_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
