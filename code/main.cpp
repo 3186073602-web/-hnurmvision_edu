@@ -309,8 +309,9 @@ int main(int argc, char** argv) {
             }
             lead_disp = std::clamp(lead_disp, -0.15, 0.15);
             static const double lead_gain = [] {
+              // 实测最优：1.1（DPS 31%，流畅）；0 时略落后。
               const char* env = std::getenv("LEAD_GAIN");
-              return env ? std::atof(env) : 0.0;
+              return env ? std::atof(env) : 1.1;
             }();
             const double lead_px_raw =
                 std::clamp(lead_gain * (lead_disp / dist_now) * fx, -80.0, 80.0);
