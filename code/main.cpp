@@ -224,7 +224,25 @@ int main(int argc, char** argv) {
         // 云台就一直停在“图像居中”位置（有 ~1.5° 的视差偏差）→ 打不中。
         static double v_static_smooth = 0.0;
         v_static_smooth = 0.9 * v_static_smooth + 0.1 * target->velocity.norm();
-        const bool is_static = v_static_smooth < 0.70;  // 速度噪声约0.4，阈值太小永不锁存
+        // 静止判定必须严格：速度噪声约 0.4 m/s，阈值放到 0.7 会把平移靶误判成静止，
+        // 于是指令被硬切到标定角 → 云台猛甩、丢靶、抽搐（实测命中率掉到 15%）。
+        // 改用“位置抖动 + 速度 + 方位接近标定角”三重条件。
+        static std::deque<Eigen::Vector3d> static_pos_hist;
+        static_pos_hist.push_back(target->position);
+        while (static_pos_hist.size() > 15) static_pos_hist.pop_front();
+        double pos_spread = 1e9;
+        if (static_pos_hist.size() >= 15) {
+          Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+          for (const auto& q : static_pos_hist) mean += q;
+          mean /= static_cast<double>(static_pos_hist.size());
+          double acc = 0.0;
+          for (const auto& q : static_pos_hist) acc += (q - mean).squaredNorm();
+          pos_spread = std::sqrt(acc / static_cast<double>(static_pos_hist.size()));
+        }
+        const double bearing_deg =
+            std::atan2(target->position.y(), target->position.x()) * 180.0 / training::kPi;
+        const bool near_calib = std::abs(bearing_deg - devices.config.static_yaw_deg) < 4.0;
+        const bool is_static = (pos_spread < 0.15) && (v_static_smooth < 0.60) && near_calib;
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
@@ -768,6 +786,14 @@ int main(int argc, char** argv) {
           }
         }
 
+        if (std::getenv("LAT_LOG") != nullptr) {
+          static int lg = 0;
+          if (++lg % 15 == 0) {
+            std::fprintf(stderr, "[lat] static=%d latched=%d spread=%.3f vsm=%.2f sol=%.1f\n",
+                         static_cast<int>(is_static), static_cast<int>(latched), pos_spread,
+                         v_static_smooth, solved.yaw * 180.0 / training::kPi);
+          }
+        }
         if (!latched && solved.control && !dist_jump) {
           if (is_static) {
             const double dy = std::abs(solved.yaw - prev_yaw);
