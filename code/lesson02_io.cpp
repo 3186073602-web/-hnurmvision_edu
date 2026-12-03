@@ -114,6 +114,18 @@ std::optional<Eigen::Vector3d> nearestArmorInGimbal(const Eigen::Vector3d& hint)
   return best;
 }
 
+std::vector<Eigen::Vector3d> allArmorsInGimbal() {
+  Bridge& b = bridge();
+  std::lock_guard<std::mutex> lock(b.mutex);
+  std::vector<Eigen::Vector3d> out;
+  if (!b.has_gimbal) return out;
+  for (const auto& [name, world] : b.armor_positions) {
+    (void)name;
+    out.push_back(b.gimbal_rotation.inverse() * (world - b.gimbal_position));
+  }
+  return out;
+}
+
 void IoContext::open() {
   Bridge& b = bridge();
   if (b.started) return;

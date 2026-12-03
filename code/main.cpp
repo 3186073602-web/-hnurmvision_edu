@@ -241,11 +241,39 @@ int main(int argc, char** argv) {
         // ==== 上限实验：用真值直接瞄准（GT_AIM）====
         static const bool gt_aim = std::getenv("GT_AIM") != nullptr;
         if (gt_aim && target) {
-          const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
-          if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+          // 按图像投影匹配真值：把每块 GT 装甲板投影到画面，
+          // 选与检测框中心最近的，避免“最近位置”匹配到别的板。
+          std::optional<Eigen::Vector3d> gt_match;
+          {
+            const double fx = devices.config.camera_matrix[0];
+            const double fy = devices.config.camera_matrix[4];
+            const double cx0 = devices.config.camera_matrix[2];
+            const double cy0 = devices.config.camera_matrix[5];
+            const Eigen::Matrix3d Rcg = calibration.camera_to_gimbal;
+            const Eigen::Vector3d tcg = calibration.camera_to_gimbal_translation;
+            double bu = -1, bv = -1;
+            if (!armors.empty()) {
+              const cv::Rect2f r = cv::boundingRect(armors.front().corners);
+              bu = r.x + r.width * 0.5;
+              bv = r.y + r.height * 0.5;
+            }
+            double best_px = 40.0;  // 40 像素门限
+            for (const auto& g : training::io::allArmorsInGimbal()) {
+              if (g.norm() > 6.0) continue;
+              const Eigen::Vector3d pc = Rcg.transpose() * (g - tcg);
+              if (pc.z() <= 0.1) continue;
+              const double u = fx * pc.x() / pc.z() + cx0;
+              const double v = fy * pc.y() / pc.z() + cy0;
+              if (bu < 0) continue;
+              const double d = std::hypot(u - bu, v - bv);
+              if (d < best_px) { best_px = d; gt_match = g; }
+            }
+          }
+          if (gt_match) {
+            const Eigen::Vector3d* gtp = &*gt_match;
             const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
             const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
-            const double rel = std::atan2(gt->y(), gt->x());
+            const double rel = std::atan2(gtp->y(), gtp->x());
             // 真值角速度（差分+平滑），用于上限实验的提前量
             static double prev_rel = rel, rel_s = rel, prev_t = 0.0;
             static bool init_r = false;
@@ -268,7 +296,11 @@ int main(int argc, char** argv) {
             command.control = true;
             const double tfl = std::max(0.3, target->position.norm()) /
                                std::max(1.0, input->bullet_speed);
-            const double lead_gt = std::clamp(gt_om * (tfl + 0.03), -0.07, 0.07);
+            static const double gt_lead_k = [] {
+              const char* e = std::getenv("GT_LEAD");
+              return e ? std::atof(e) : 1.0;
+            }();
+            const double lead_gt = std::clamp(gt_lead_k * gt_om * (tfl + 0.03), -0.07, 0.07);
             command.yaw = gyaw + rel + lead_gt;
             // 抬枪角用弹道解算（可能目标距离与静止靶不同）
             command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
