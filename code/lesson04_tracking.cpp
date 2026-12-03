@@ -649,14 +649,33 @@ std::optional<Target> lesson04_tracking(
 
   // 记录“测量时刻”的世界方位与角速度，供直接角度瞄准使用。
   {
-    const Eigen::Vector3d pos_map = imu_q * (calibration.camera_to_gimbal * measured +
-                                             calibration.camera_to_gimbal_translation);
+    // 注意：measured 已经是“map 朝向、云台原点”下的位置（solveArmorPosition 的返回值），
+    // 不能再乘一次 imu_q。
+    const Eigen::Vector3d pos_map = measured;
     g_last_world_yaw = std::atan2(pos_map.y(), pos_map.x());
     g_last_world_yaw_t = std::chrono::duration<double>(
         timestamp.time_since_epoch()).count();
-    const Eigen::Vector3d pg = imu_q.inverse() * state.velocity;
-    const double r = std::max(0.3, pos_map.norm());
-    g_last_omega = pg.y() / r;  // 云台系横向速度 → 角速度
+    // 角速度由“测量方位的平滑差分”得到：比滤波速度干净得多。
+    static double prev_yaw = 0.0, prev_t = 0.0, yaw_smooth = 0.0;
+    static bool yaw_init = false;
+    const double now_t = g_last_world_yaw_t;
+    if (!yaw_init) {
+      prev_yaw = g_last_world_yaw;
+      yaw_smooth = g_last_world_yaw;
+      prev_t = now_t;
+      yaw_init = true;
+    } else {
+      yaw_smooth = 0.8 * yaw_smooth + 0.2 * g_last_world_yaw;
+      const double dt_y = now_t - prev_t;
+      if (dt_y > 1e-3 && dt_y < 0.2) {
+        double d = yaw_smooth - prev_yaw;
+        while (d > M_PI) d -= 2.0 * M_PI;
+        while (d < -M_PI) d += 2.0 * M_PI;
+        g_last_omega = d / dt_y;
+      }
+      prev_yaw = yaw_smooth;
+      prev_t = now_t;
+    }
   }
 
   // ==== 观测选择：图像残差（IMG_UPD）或 PnP 位置 ====

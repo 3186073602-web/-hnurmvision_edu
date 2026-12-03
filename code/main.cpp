@@ -273,8 +273,10 @@ int main(int argc, char** argv) {
             const char* e = std::getenv("DIR_TRIM");
             return e ? std::atof(e) : 0.0;
           }();
-          command.yaw = training::lastMeasuredWorldYaw() +
-                        dir_omega * training::lastTargetOmega() * lead_t +
+          // 角速度限幅 + 提前角限幅：换板瞬间 ω 会尖峰，直接用会把云台甩飞。
+          const double om = std::clamp(dir_omega * training::lastTargetOmega(), -1.2, 1.2);
+          double lead_ang = std::clamp(om * lead_t, -0.07, 0.07);   // ±4°
+          command.yaw = training::lastMeasuredWorldYaw() + lead_ang +
                         dir_trim * training::kPi / 180.0;
           command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
           command.shoot = devices.config.allow_fire;
@@ -639,6 +641,21 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.z());
       }
 
+      if (std::getenv("MEAW_LOG") != nullptr && target) {
+        static int mw = 0;
+        const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+        const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
+        const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
+        if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+          if (++mw % 5 == 0) {
+            std::fprintf(stderr, "[meaw] meas=%.2f gimbal=%.2f gt_world=%.2f rel=%.2f\n",
+                         training::lastMeasuredWorldYaw() * 180.0 / training::kPi,
+                         gyaw * 180.0 / training::kPi,
+                         (gyaw + std::atan2(gt->y(), gt->x())) * 180.0 / training::kPi,
+                         std::atan2(gt->y(), gt->x()) * 180.0 / training::kPi);
+          }
+        }
+      }
       if (std::getenv("AIMSTAT_LOG") != nullptr) {
         static int st = 0;
         const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
