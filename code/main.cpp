@@ -136,7 +136,6 @@ int main(int argc, char** argv) {
     static bool has_aim_point = false;
     static cv::Point2f aim_px_draw(0.0F, 0.0F);
     static double last_cmd_yaw = -training::kPi * 0.5;
-    static int lost_streak = 0;   // 连续丢失帧数（用于搜索前缓冲）
     static bool has_aim_px = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
@@ -860,21 +859,13 @@ int main(int argc, char** argv) {
         if (command.control && devices.config.allow_fire && aligned && aligned_v) command.shoot = true;
 
       } else {
-        // 丢失目标：先保持 1 秒（短暂丢帧不开搜索、不甩云台），
-        // 超过 1 秒才慢速左右扫描；扫描期间不开火。
-        ++lost_streak;
+        // 丢失目标：慢速左右扫描，自动找回视野里的靶车。
+        static double search_phase = 0.0;
+        search_phase += 0.015;
         command.control = true;
-        if (lost_streak < 30) {
-          command.yaw = last_cmd_yaw;
-          command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
-          command.shoot = devices.config.allow_fire;   // 短暂丢失仍继续打
-        } else {
-          static double search_phase = 0.0;
-          search_phase += 0.015;
-          command.shoot = false;
-          command.yaw = last_cmd_yaw + 0.45 * std::sin(search_phase);  // ±26° 扫描
-          command.pitch = 27.0 * training::kPi / 180.0;
-        }
+        command.shoot = false;
+        command.yaw = last_cmd_yaw + 0.45 * std::sin(search_phase);  // 在最后方位附近 ±26° 扫描
+        command.pitch = 27.0 * training::kPi / 180.0;
       }
 
       if (std::getenv("CALIB2_LOG") != nullptr && target) {
@@ -897,10 +888,7 @@ int main(int argc, char** argv) {
       }
 
       // 记录最近一次有效指令方位，用于丢失后的搜索中心。
-      if (target) {
-        lost_streak = 0;
-        if (command.control) last_cmd_yaw = command.yaw;
-      }
+      if (target && command.control) last_cmd_yaw = command.yaw;
 
       if (std::getenv("LOSS_LOG") != nullptr) {
         static int ll = 0;
