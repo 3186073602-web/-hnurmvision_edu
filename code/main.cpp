@@ -756,7 +756,31 @@ int main(int argc, char** argv) {
           command = solved;
         }
         // 火控：有解且允许开火时持续请求发射；云台对齐后弹丸自然命中。
-        if (command.control && devices.config.allow_fire) command.shoot = true;
+        // 射击门控：只有瞄准误差足够小才开火，避免把“必不中”的子弹打出去。
+        static const double fire_gate = [] {
+          const char* e = std::getenv("FIRE_GATE");
+          return e ? std::atof(e) : 1e9;
+        }();
+        // 速度门控：只在目标横向速度低（端点折返）时开火。
+        static const double fire_vgate = [] {
+          const char* e = std::getenv("FIRE_VGATE");
+          return e ? std::atof(e) : 1e9;
+        }();
+        if (fire_vgate < 1e8 && target) {
+          const Eigen::Vector3d vc = input->imu_q.inverse() * target->velocity;
+          if (std::abs(vc.y()) > fire_vgate) aligned_v = false;
+        }
+        bool aligned = true;
+        bool aligned_v = true;
+        if (fire_gate < 1e8 && !armors.empty()) {
+          const cv::Rect2f fb = cv::boundingRect(armors.front().corners);
+          const double fcx = fb.x + fb.width * 0.5;
+          const double fcy = fb.y + fb.height * 0.5;
+          const double tcx = devices.config.camera_matrix[2];
+          const double tcy = devices.config.camera_matrix[5];
+          aligned = std::hypot(fcx - tcx, fcy - tcy) < fire_gate;
+        }
+        if (command.control && devices.config.allow_fire && aligned && aligned_v) command.shoot = true;
 
       } else {
         // 丢失目标：慢速左右扫描，自动找回视野里的靶车。
