@@ -449,6 +449,39 @@ int main(int argc, char** argv) {
             // 实测：yaw 增大 → 画面里的板向右移；所以板在右（cx>cx_set）时要
             // 减小 yaw 才能把板拉到设定点。
             double dy = kServoGain * (cx_set - cx) / fx + omega_ff * dt_ff;
+
+            // ==== 速度模式（VEL_MODE=1）====
+            // 指令转速 = 模型角速度前馈 + 小增益位置修正。
+            // 主流做法：让云台“以目标角速度转动”，位置误差只做慢修正，
+            // 避免大误差追赶带来的相位滞后与过冲。
+            static const bool vel_mode = std::getenv("VEL_MODE") != nullptr;
+            if (vel_mode) {
+              static const double kff = [] {
+                const char* e = std::getenv("VEL_FF");
+                return e ? std::atof(e) : 1.0;
+              }();
+              static const double kp_v = [] {
+                const char* e = std::getenv("VEL_KP");
+                return e ? std::atof(e) : 0.06;
+              }();
+              // 模型角速度（rad/s）：用谐波预测在 lead 处的方位变化率
+              const double wv = 2.0 * training::kPi / std::max(0.5, training::targetPeriod());
+              const Eigen::Vector3d pv = target->position;
+              const Eigen::Vector3d vv = target->velocity;
+              const Eigen::Vector3d av = target->acceleration;
+              const Eigen::Vector3d cv = pv + av / (wv * wv);
+              auto pred_at = [&](double dt) {
+                return cv + (pv - cv) * std::cos(wv * dt) +
+                       vv * (std::sin(wv * dt) / wv);
+              };
+              const Eigen::Vector3d pa = pred_at(lead_s);
+              const Eigen::Vector3d pb = pred_at(lead_s + 0.05);
+              double dth = std::atan2(pb.y(), pb.x()) - std::atan2(pa.y(), pa.x());
+              while (dth > M_PI) dth -= 2.0 * M_PI;
+              while (dth < -M_PI) dth += 2.0 * M_PI;
+              const double omega_model = dth / 0.05;
+              dy = kff * omega_model * dt_ff + kp_v * (cx_set - cx) / fx;
+            }
             // pitch 固定为标定值：弹道解算值会通过 PnP 的 z 形成正反馈，
             // 越抬越高（实测从 27.5° 漂到 31°）。只让 yaw 闭环。
             const double pitch_fixed = devices.config.static_pitch_deg * training::kPi / 180.0;
@@ -464,6 +497,7 @@ int main(int argc, char** argv) {
               if (err_px > 25.0) step_limit = 0.021;       // 1.2°/帧 = 36°/s
               else if (err_px > 10.0) step_limit = 0.013;  // 0.75°/帧 = 22°/s
             }
+            if (vel_mode) step_limit = std::max(step_limit, 0.025);
             dy = std::clamp(dy, -step_limit, step_limit);
             dp = std::clamp(dp, -kMaxStep, kMaxStep);
             const double deadband = fast_frames >= 8 ? 0.0010 : kDeadband;
