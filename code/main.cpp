@@ -240,14 +240,37 @@ int main(int argc, char** argv) {
         }
         // ==== 上限实验：用真值直接瞄准（GT_AIM）====
         static const bool gt_aim = std::getenv("GT_AIM") != nullptr;
-        if (false && gt_aim && target) {
+        if (gt_aim && target) {
           const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
           if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
             const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
             const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
             const double rel = std::atan2(gt->y(), gt->x());
+            // 真值角速度（差分+平滑），用于上限实验的提前量
+            static double prev_rel = rel, rel_s = rel, prev_t = 0.0;
+            static bool init_r = false;
+            const double t_now = std::chrono::duration<double>(
+                input->timestamp.time_since_epoch()).count();
+            double gt_om = 0.0;
+            if (!init_r) { prev_rel = rel; rel_s = rel; prev_t = t_now; init_r = true; }
+            else {
+              rel_s = 0.8 * rel_s + 0.2 * rel;
+              const double dt_r = t_now - prev_t;
+              if (dt_r > 1e-3) {
+                double d = rel_s - prev_rel;
+                while (d > M_PI) d -= 2.0 * M_PI;
+                while (d < -M_PI) d += 2.0 * M_PI;
+                gt_om = d / dt_r;
+              }
+              prev_rel = rel_s;
+              prev_t = t_now;
+            }
             command.control = true;
-            command.yaw = gyaw + rel;
+            const double tfl = std::max(0.3, target->position.norm()) /
+                               std::max(1.0, input->bullet_speed);
+            const double lead_gt = std::clamp(gt_om * (tfl + 0.03), -0.07, 0.07);
+            command.yaw = gyaw + rel + lead_gt;
+            // 抬枪角用弹道解算（可能目标距离与静止靶不同）
             command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
             command.shoot = devices.config.allow_fire;
             set_flag = true;
@@ -591,7 +614,9 @@ int main(int argc, char** argv) {
             stable_frames = 0;
           }
         }
-        if (latched && is_static) {
+        if (set_flag) {
+          // 指令已由 GT_AIM / DIRECT_YAW 等实验模式设置，不能再被伺服装配覆盖。
+        } else if (latched && is_static) {
           command.control = true;
           command.yaw = latched_yaw + devices.config.aim_yaw_trim_deg * training::kPi / 180.0;
           command.pitch = latched_pitch;
@@ -645,6 +670,20 @@ int main(int argc, char** argv) {
       // 记录最近一次有效指令方位，用于丢失后的搜索中心。
       if (target && command.control) last_cmd_yaw = command.yaw;
 
+      if (std::getenv("LOSS_LOG") != nullptr) {
+        static int ll = 0;
+        if (++ll % 2 == 0) {
+          double bx = -1, by = -1;
+          if (!armors.empty()) {
+            const cv::Rect2f r = cv::boundingRect(armors.front().corners);
+            bx = r.x + r.width * 0.5;
+            by = r.y + r.height * 0.5;
+          }
+          std::fprintf(stderr, "[loss] n=%zu tgt=%d box=(%.0f,%.0f) w=%d h=%d\n",
+                       armors.size(), target ? 1 : 0, bx, by,
+                       input->image.cols, input->image.rows);
+        }
+      }
       if (std::getenv("MEAW_LOG") != nullptr && target) {
         static int mw = 0;
         const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
