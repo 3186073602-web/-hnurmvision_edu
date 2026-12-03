@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
     static bool has_aim_point = false;
     static cv::Point2f aim_px_draw(0.0F, 0.0F);
     static double last_cmd_yaw = -training::kPi * 0.5;
+    static double last_sent_cmd = -training::kPi * 0.5;   // 上一帧真正发出的 yaw
     static int lost_streak = 0;
     static bool has_aim_px = false;
     if (input) {
@@ -230,9 +231,9 @@ int main(int argc, char** argv) {
         // 改用“位置抖动 + 速度 + 方位接近标定角”三重条件。
         static std::deque<Eigen::Vector3d> static_pos_hist;
         static_pos_hist.push_back(target->position);
-        while (static_pos_hist.size() > 30) static_pos_hist.pop_front();  // 1 秒窗口
+        while (static_pos_hist.size() > 60) static_pos_hist.pop_front();  // 2 秒窗口（平移靶半周期就动 1 m）
         double pos_spread = 1e9;
-        if (static_pos_hist.size() >= 30) {
+        if (static_pos_hist.size() >= 60) {
           Eigen::Vector3d mean = Eigen::Vector3d::Zero();
           for (const auto& q : static_pos_hist) mean += q;
           mean /= static_cast<double>(static_pos_hist.size());
@@ -243,7 +244,20 @@ int main(int argc, char** argv) {
         const double bearing_deg =
             std::atan2(target->position.y(), target->position.x()) * 180.0 / training::kPi;
         const bool near_calib = std::abs(bearing_deg - devices.config.static_yaw_deg) < 8.0;
-        const bool is_static = (pos_spread < 0.20) && (v_static_smooth < 0.80) && near_calib;
+        static const bool no_latch = std::getenv("NO_LATCH") != nullptr;
+        // 静止判据：2 秒内“指令自身”的摆幅。
+        // 位置估计对静止靶也会摆动 ±0.4 m（云台耦合），所以不能用位置；
+        // 但云台是否在动是可信的：静止靶指令几乎不变，平移靶必须 ±10° 摆动。
+        static std::deque<double> cmd_hist;
+        cmd_hist.push_back(last_sent_cmd);
+        while (cmd_hist.size() > 60) cmd_hist.pop_front();
+        double cm = 0.0;
+        for (double v : cmd_hist) cm += v;
+        cm /= static_cast<double>(cmd_hist.size());
+        double cmd_span = 0.0;
+        for (double v : cmd_hist) cmd_span = std::max(cmd_span, std::abs(v - cm));
+        const bool is_static = !no_latch && (cmd_hist.size() >= 60) &&
+                               (cmd_span < 0.06) && near_calib;   // 摆幅 < 3.4°
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
@@ -798,9 +812,10 @@ int main(int argc, char** argv) {
         if (std::getenv("LAT_LOG") != nullptr) {
           static int lg = 0;
           if (++lg % 15 == 0) {
-            std::fprintf(stderr, "[lat] static=%d latched=%d spread=%.3f vsm=%.2f sol=%.1f\n",
-                         static_cast<int>(is_static), static_cast<int>(latched), pos_spread,
-                         v_static_smooth, solved.yaw * 180.0 / training::kPi);
+            std::fprintf(stderr, "[lat] static=%d latched=%d span=%.1fdeg spread=%.3f sol=%.1f\n",
+                         static_cast<int>(is_static), static_cast<int>(latched),
+                         cmd_span * 180.0 / training::kPi, pos_spread,
+                         solved.yaw * 180.0 / training::kPi);
           }
         }
         if (!latched && solved.control && !dist_jump) {
@@ -939,6 +954,7 @@ int main(int argc, char** argv) {
         while (d < -M_PI) d += 2.0 * M_PI;
         command.yaw = last_out_yaw + std::clamp(d, -out_slew, out_slew);
         last_out_yaw = command.yaw;
+        last_sent_cmd = command.yaw;
       }
 
       if (std::getenv("JUMP_LOG") != nullptr) {
@@ -1047,12 +1063,22 @@ int main(int argc, char** argv) {
       }
       if (std::getenv("GIM_LOG") != nullptr) {
         static int gl = 0;
-        if (++gl % 5 == 0) {
-          const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
-          std::fprintf(stderr, "[gim] cmd=%.2f imu=%.2f pitch_cmd=%.2f\n",
-                       command.yaw * 180.0 / training::kPi,
-                       std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / training::kPi,
-                       command.pitch * 180.0 / training::kPi);
+        static double prev_imu = 0.0;
+        static double prev_t = 0.0;
+        const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+        const double imu_d = std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / training::kPi;
+        const double t_now = std::chrono::duration<double>(
+            input->timestamp.time_since_epoch()).count();
+        double vel = 0.0;
+        if (prev_t > 0.0) {
+          double dt = std::clamp(t_now - prev_t, 1e-3, 0.2);
+          vel = (imu_d - prev_imu) / dt;
+        }
+        prev_imu = imu_d;
+        prev_t = t_now;
+        if (++gl % 2 == 0) {
+          std::fprintf(stderr, "[gim] cmd=%.2f imu=%.2f vel=%.1f\n",
+                       command.yaw * 180.0 / training::kPi, imu_d, vel);
         }
       }
       if (std::getenv("CMD_LOG") != nullptr) {
