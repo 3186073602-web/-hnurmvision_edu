@@ -920,6 +920,39 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.z());
       }
 
+      // ==== 输出转速限制：抹平偶发的 9~16° 跳变 ====
+      // 云台能力约 86°/s，这里限到 60°/s（2°/帧@30fps），足够跟随，
+      // 但不会让一次坏测量把云台甩出去。
+      {
+        static double last_out_yaw = 0.0;
+        static bool has_last_out = false;
+        static const double out_slew = [] {
+          const char* e = std::getenv("OUT_SLEW");
+          return e ? std::atof(e) * training::kPi / 180.0 : 2.0 * training::kPi / 180.0;
+        }();
+        if (!has_last_out) {
+          last_out_yaw = command.yaw;
+          has_last_out = true;
+        }
+        double d = command.yaw - last_out_yaw;
+        while (d > M_PI) d -= 2.0 * M_PI;
+        while (d < -M_PI) d += 2.0 * M_PI;
+        command.yaw = last_out_yaw + std::clamp(d, -out_slew, out_slew);
+        last_out_yaw = command.yaw;
+      }
+
+      if (std::getenv("JUMP_LOG") != nullptr) {
+        static int jl = 0;
+        static double prev_cmd_jump = 0.0;
+        const double cmd_deg = command.yaw * 180.0 / training::kPi;
+        const double d_cmd = std::abs(cmd_deg - prev_cmd_jump);
+        prev_cmd_jump = cmd_deg;
+        if (++jl % 3 == 0) {
+          std::fprintf(stderr, "[jump] cmd=%.1f dcmd=%.2f tgt=%d ctrl=%d\n",
+                       cmd_deg, d_cmd, target ? 1 : 0, command.control ? 1 : 0);
+        }
+      }
+
       // 记录最近一次有效指令方位，用于丢失后的搜索中心。
       if (target) {
         lost_streak = 0;
