@@ -333,7 +333,9 @@ int main(int argc, char** argv) {
           // 在历史里插值
           bool found = false;
           double y_pred = 0.0;
-          for (std::size_t i = 1; i < yaw_hist.size(); ++i) {
+          // 历史不足一个周期时不要用（会给出垃圾预测），回退到伺服。
+          const bool enough = !yaw_hist.empty() && yaw_hist.front().first <= t_query;
+          for (std::size_t i = 1; enough && i < yaw_hist.size(); ++i) {
             if (yaw_hist[i].first >= t_query) {
               const auto& a = yaw_hist[i - 1];
               const auto& b = yaw_hist[i];
@@ -341,6 +343,14 @@ int main(int argc, char** argv) {
               y_pred = a.second + w * (b.second - a.second);
               found = true;
               break;
+            }
+          }
+          if (std::getenv("PPER_DBG") != nullptr) {
+            static int pd = 0;
+            if (++pd % 20 == 0) {
+              std::fprintf(stderr, "[pper] n=%zu tq=%.2f pred=%.2f meas=%.2f dt=%.3f\n",
+                           yaw_hist.size(), t_query, y_pred * 180.0 / training::kPi,
+                           y_meas * 180.0 / training::kPi, now_s - t_meas);
             }
           }
           if (found) {
