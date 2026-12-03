@@ -555,11 +555,21 @@ std::optional<Target> lesson04_tracking(
       if (!solveArmorPosition(candidate, calibration, imu_q,
                               candidate_position))
         continue;
-      const double distance = (candidate_position - predicted).norm();
+      // 换板身份：同时参考滤波预测和“上一帧实际接受的原始位置”，
+      // 两者取更近的，避免滤波器漂移时把真板排除掉。
+      static Eigen::Vector3d last_raw = Eigen::Vector3d::Zero();
+      static bool has_last_raw = false;
+      const double d_pred = (candidate_position - predicted).norm();
+      const double d_raw = has_last_raw
+          ? (candidate_position - last_raw).norm() : 1e9;
+      const double distance = std::min(d_pred, d_raw);
+      if (!has_last_raw) last_raw = candidate_position;
       if (distance < best_distance) {
         best_distance = distance;
         armor = &candidate;
         measured = candidate_position;
+        last_raw = candidate_position;
+        has_last_raw = true;
       }
     }
     if (armor == nullptr) {
