@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
         // 云台就一直停在“图像居中”位置（有 ~1.5° 的视差偏差）→ 打不中。
         static double v_static_smooth = 0.0;
         v_static_smooth = 0.9 * v_static_smooth + 0.1 * target->velocity.norm();
-        const bool is_static = v_static_smooth < 0.25;
+        const bool is_static = v_static_smooth < 0.70;  // 速度噪声约0.4，阈值太小永不锁存
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
@@ -724,8 +724,8 @@ int main(int argc, char** argv) {
           if (is_static) {
             const double dy = std::abs(solved.yaw - prev_yaw);
             const double dp = std::abs(solved.pitch - prev_pitch);
-            if (dy < 0.02 && dp < 0.02) ++stable_frames; else stable_frames = 0;
-            if (stable_frames >= 8) {  // 连续 8 帧几乎不动 → 定住
+            if (dy < 0.05 && dp < 0.05) ++stable_frames; else stable_frames = 0;
+            if (stable_frames >= 10) {  // 连续 10 帧几乎不动 → 定住
               latched = true;
               latched_yaw = cmd_yaw;
               latched_pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
@@ -738,7 +738,9 @@ int main(int argc, char** argv) {
           // 指令已由 GT_AIM / DIRECT_YAW 等实验模式设置，不能再被伺服装配覆盖。
         } else if (latched && is_static) {
           command.control = true;
-          command.yaw = latched_yaw + devices.config.aim_yaw_trim_deg * training::kPi / 180.0;
+          // 静止时直接用标定角：锁存值会随伺服收敛点浮动（实测 -91.5 / -89.2 都出现过），
+          // 而标定角 (-90°, 27.5°) 在仿真里稳定命中。
+          command.yaw = devices.config.static_yaw_deg * training::kPi / 180.0;
           command.pitch = latched_pitch;
           if (devices.config.allow_fire) command.shoot = true;
           lost_frames = 0;
@@ -766,12 +768,12 @@ int main(int argc, char** argv) {
           const char* e = std::getenv("FIRE_VGATE");
           return e ? std::atof(e) : 1e9;
         }();
+        bool aligned = true;
+        bool aligned_v = true;
         if (fire_vgate < 1e8 && target) {
           const Eigen::Vector3d vc = input->imu_q.inverse() * target->velocity;
           if (std::abs(vc.y()) > fire_vgate) aligned_v = false;
         }
-        bool aligned = true;
-        bool aligned_v = true;
         if (fire_gate < 1e8 && !armors.empty()) {
           const cv::Rect2f fb = cv::boundingRect(armors.front().corners);
           const double fcx = fb.x + fb.width * 0.5;
