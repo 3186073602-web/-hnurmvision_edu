@@ -309,6 +309,27 @@ int main(int argc, char** argv) {
           }
         }
 
+        // ==== 参考实现瞄准（REF_AIM=1）====
+        // 与课程参考实现一致：PnP/跟踪结果直接进 lesson05，绝对角下发，
+        // 不做图像伺服、不做锁存、不加视差/trim 补偿。
+        static const bool ref_aim = std::getenv("REF_AIM") != nullptr;
+        if (ref_aim) {
+          const auto sol_ref = training::lesson05_aiming(*target, input->timestamp,
+                                                         input->bullet_speed);
+          if (sol_ref.control) {
+            command = sol_ref;
+            command.control = true;
+            if (std::getenv("REF_FIXED_PITCH") != nullptr) {
+              command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+            }
+            command.shoot = devices.config.allow_fire;
+            set_flag = true;
+          } else {
+            command = sol_ref;
+            set_flag = true;
+          }
+        }
+
         // ==== 周期预测瞄准（PERIOD_PRED=1）====
         // 目标为周期 T 的正弦往复 ⇒ yaw(t+lead) ≈ yaw(t+lead-T)。
         // 用“上一周期同相位”的实测方位直接作为指令，完全绕开速度估计。
@@ -640,7 +661,34 @@ int main(int argc, char** argv) {
                 }
               }
             }
-            const double cx_set = cx_base - lead_px_use - lead_px_px;
+            // ==== 投影未来位置（PROJ_LEAD=1）====
+            // 用谐波模型预测 lead 后的位置，投影到图像作为伺服设定点。
+            static const bool proj_lead = std::getenv("PROJ_LEAD") != nullptr;
+            cv::Point2f proj_set(cx0, devices.config.camera_matrix[5]);
+            bool proj_ok = false;
+            if (proj_lead) {
+              const double wq = 2.0 * training::kPi / std::max(0.5, training::targetPeriod());
+              const Eigen::Vector3d pq = target->position;
+              const Eigen::Vector3d vq = target->velocity;
+              const Eigen::Vector3d aq = target->acceleration;
+              const Eigen::Vector3d cq = pq + aq / (wq * wq);
+              const Eigen::Vector3d p_pred = cq + (pq - cq) * std::cos(wq * lead_s) +
+                                             vq * (std::sin(wq * lead_s) / wq);
+              const Eigen::Vector3d pg = input->imu_q.inverse() * p_pred;
+              const Eigen::Vector3d pc = calibration.camera_to_gimbal.transpose() *
+                                         (pg - calibration.camera_to_gimbal_translation);
+              if (pc.z() > 0.2) {
+                const double fx_p = devices.config.camera_matrix[0];
+                const double fy_p = devices.config.camera_matrix[4];
+                const double cx_p = devices.config.camera_matrix[2];
+                const double cy_p = devices.config.camera_matrix[5];
+                proj_set = cv::Point2f(static_cast<float>(fx_p * pc.x() / pc.z() + cx_p),
+                                       static_cast<float>(fy_p * pc.y() / pc.z() + cy_p));
+                proj_ok = true;
+              }
+            }
+            const double cx_set = proj_ok ? proj_set.x
+                                          : (cx_base - lead_px_use - lead_px_px);
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
@@ -900,6 +948,16 @@ int main(int argc, char** argv) {
                          gyaw, gt_yaw, cmd_yaw_now, gyaw - gt_yaw);
           }
         }
+        }
+      }
+      if (std::getenv("GIM_LOG") != nullptr) {
+        static int gl = 0;
+        if (++gl % 5 == 0) {
+          const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+          std::fprintf(stderr, "[gim] cmd=%.2f imu=%.2f pitch_cmd=%.2f\n",
+                       command.yaw * 180.0 / training::kPi,
+                       std::atan2(rot(1, 0), rot(0, 0)) * 180.0 / training::kPi,
+                       command.pitch * 180.0 / training::kPi);
         }
       }
       if (std::getenv("CMD_LOG") != nullptr) {
