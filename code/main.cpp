@@ -231,11 +231,28 @@ int main(int argc, char** argv) {
         static bool has_cmd = false;
         static double last_dist = 0.0;
         bool dist_jump = false;
+        bool set_flag = false;
         {
           const double d = target->position.norm();
           if (last_dist > 0.5 && std::abs(d - last_dist) / last_dist > 0.15) dist_jump = true;
           last_dist = d;
         }
+        // ==== 上限实验：用真值直接瞄准（GT_AIM）====
+        static const bool gt_aim = std::getenv("GT_AIM") != nullptr;
+        if (false && gt_aim && target) {
+          const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
+          if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+            const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+            const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
+            const double rel = std::atan2(gt->y(), gt->x());
+            command.control = true;
+            command.yaw = gyaw + rel;
+            command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+            command.shoot = devices.config.allow_fire;
+            set_flag = true;
+          }
+        }
+
         // ==== 绝对角瞄准（结构实验）====
         // 直接用“谐波预测方位 + 弹道抬枪角”作为指令，不再走图像伺服积分。
         static const bool abs_aim = std::getenv("ABS_AIM") != nullptr;
@@ -274,6 +291,8 @@ int main(int argc, char** argv) {
           } else {
             command = sol_abs;
           }
+        } else if (set_flag) {
+          // 已由 GT_AIM 设置指令
         } else if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
           const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动

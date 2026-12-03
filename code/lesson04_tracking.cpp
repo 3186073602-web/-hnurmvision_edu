@@ -228,6 +228,89 @@ void correctFilter(TrackingState& state, const Eigen::Vector3d& measurement) {
   clampVelocity(state.filter_state);
 }
 
+
+// ==== 图像残差更新（结构性改动）====
+// 观测用“检测框中心像素”而不是 PnP 的 3D 位置：
+//   - 深度不再参与更新（避免 PnP 深度抖动）；
+//   - 观测与云台姿态通过 R_imu 显式耦合，而不是隐含在位置里。
+void correctFilterImage(TrackingState& state, const cv::Point2f& uv,
+                        const Eigen::Quaterniond& imu_q,
+                        const CameraCalibration& calibration,
+                        double measured_range = -1.0) {
+  const Eigen::Matrix3d Rg = imu_q.toRotationMatrix();
+  const Eigen::Matrix3d Rcg = calibration.camera_to_gimbal;
+  const Eigen::Vector3d tcg = calibration.camera_to_gimbal_translation;
+  const double fx = calibration.matrix.at<double>(0, 0);
+  const double fy = calibration.matrix.at<double>(1, 1);
+  const double cx0 = calibration.matrix.at<double>(0, 2);
+  const double cy0 = calibration.matrix.at<double>(1, 2);
+
+  const Eigen::Vector3d p = state.filter_state.head<3>();
+  const Eigen::Vector3d pg = Rg.transpose() * p;
+  const Eigen::Vector3d pc = Rcg.transpose() * (pg - tcg);
+  if (pc.z() <= 0.1) return;
+
+  const double u_pred = fx * pc.x() / pc.z() + cx0;
+  const double v_pred = fy * pc.y() / pc.z() + cy0;
+  Eigen::Vector2d residual(uv.x - u_pred, uv.y - v_pred);
+  if (std::getenv("IMG_DBG") != nullptr) {
+    static int d = 0;
+    if (++d % 20 == 0) {
+      std::fprintf(stderr, "[imgres] du=%.1f dv=%.1f pc=(%.2f,%.2f,%.2f)\n",
+                   residual.x(), residual.y(), pc.x(), pc.y(), pc.z());
+    }
+  }
+
+  // 雅可比（2x3 位置部分）
+  Eigen::Matrix<double, 2, 3> A;
+  A << fx / pc.z(), 0.0, -fx * pc.x() / (pc.z() * pc.z()),
+       0.0, fy / pc.z(), -fy * pc.y() / (pc.z() * pc.z());
+  const Eigen::Matrix<double, 2, 3> J2 = A * Rcg.transpose() * Rg.transpose();
+
+  Eigen::Matrix<double, 2, 9> H = Eigen::Matrix<double, 2, 9>::Zero();
+  H.block<2, 3>(0, 0) = J2;
+
+  const double r_pix = 1.5;  // 像素噪声（检测框中心抖动约 1~2 px）
+  const Eigen::Matrix2d Rm = Eigen::Matrix2d::Identity() * (r_pix * r_pix);
+  const Eigen::Matrix2d S = H * state.filter_covariance * H.transpose() + Rm;
+
+  // 简单门控：残差过大视为坏匹配
+  const double mahal = residual.transpose() * S.inverse() * residual;
+  static const double gate = [] {
+    const char* e = std::getenv("IMG_GATE");
+    return e ? std::atof(e) : 25.0;
+  }();
+  if (!std::isfinite(mahal) || mahal > gate) return;
+
+  const Eigen::Matrix<double, 9, 2> K =
+      state.filter_covariance * H.transpose() * S.inverse();
+  state.filter_state += K * residual;
+  state.filter_covariance =
+      (FilterCovariance::Identity() - K * H) * state.filter_covariance;
+  state.filter_covariance =
+      0.5 * (state.filter_covariance + state.filter_covariance.transpose());
+
+  // 弱距离约束：图像观测只能约束方位，深度不可观测会漂移，
+  // 因此把 PnP 距离作为低权重（噪声 0.2 m）的一维更新来稳住深度。
+  if (measured_range > 0.3) {
+    const Eigen::Vector3d p_mod = state.filter_state.head<3>();
+    const double r_mod = std::max(0.3, p_mod.norm());
+    Eigen::Matrix<double, 1, 9> Hr = Eigen::Matrix<double, 1, 9>::Zero();
+    Hr.block<1, 3>(0, 0) = (p_mod / r_mod).transpose();
+    const double r_noise = 0.2;
+    const double S_r = (Hr * state.filter_covariance * Hr.transpose())(0, 0) +
+                       r_noise * r_noise;
+    const Eigen::Matrix<double, 9, 1> Kr =
+        state.filter_covariance * Hr.transpose() / S_r;
+    state.filter_state += Kr * (measured_range - r_mod);
+    state.filter_covariance =
+        (FilterCovariance::Identity() - Kr * Hr) * state.filter_covariance;
+    state.filter_covariance =
+        0.5 * (state.filter_covariance + state.filter_covariance.transpose());
+  }
+  clampVelocity(state.filter_state);
+}
+
 void syncState(TrackingState& state) {
   state.position = state.filter_state.head<3>();
   state.velocity = state.filter_state.segment<3>(3);
@@ -545,7 +628,28 @@ std::optional<Target> lesson04_tracking(
   state.last_target_center = armorCenter(*armor);
   state.last_target_center_valid = true;
 
-  updateMeasurement(state, measured, timestamp);
+  // ==== 观测选择：图像残差（IMG_UPD）或 PnP 位置 ====
+  static const bool img_upd = std::getenv("IMG_UPD") != nullptr;
+  if (img_upd && armor != nullptr) {
+    if (!state.has_measurement || !state.filter_initialized) {
+      updateMeasurement(state, measured, timestamp);  // 首帧用 3D 初始化深度
+    } else {
+      const double dt = secondsBetween(state.last_update_time, timestamp);
+      if (dt > 1e-4 && dt <= kMaxVelocityDt) {
+        predictFilter(state, dt);
+      } else if (dt > kMaxVelocityDt) {
+        updateMeasurement(state, measured, timestamp);
+      }
+      state.last_update_time = timestamp;
+      correctFilterImage(state, armorCenter(*armor), imu_q, calibration, measured.norm());
+      syncState(state);
+      state.has_measurement = true;
+      state.last_measurement = measured;
+      state.last_measurement_time = timestamp;
+    }
+  } else {
+    updateMeasurement(state, measured, timestamp);
+  }
   updateDebugCenter(state, imu_q, calibration);
   if (!state.locked) return std::nullopt;
 
