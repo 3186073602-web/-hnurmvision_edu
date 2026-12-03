@@ -30,7 +30,7 @@ constexpr double kHarmonicPositionNoise = 5.0e-5;
 constexpr double kHarmonicVelocityNoise = 5.0e-3;
 constexpr double kHarmonicCenterNoise = 5.0e-6;
 constexpr double kMeasurementNoise = 1.5e-3;
-constexpr double kHitRateResetPeriod = 2.3;  
+constexpr double kHitRateResetPeriod = 1.0e9;  // 关闭每 2.3 s 的滤波重置（会造成周期性跳动）  
 constexpr double kInitialPositionVariance = 0.01;
 constexpr double kInitialVelocityVariance = 1.0;
 constexpr double kInitialCenterVariance = 1.0;
@@ -522,7 +522,7 @@ std::optional<Target> lesson04_tracking(
   
   static int filter_frame_counter = 0;
   ++filter_frame_counter;
-  constexpr int kFilterUpdateStride = 2;
+  constexpr int kFilterUpdateStride = 1;  // 每帧更新，减少 coast 预测带来的抖动
   if (state.locked &&
       filter_frame_counter % kFilterUpdateStride != 0) {
     coast(state, timestamp);
