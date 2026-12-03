@@ -20,7 +20,7 @@ namespace training {
 // 验收：仿真器完成静止靶、平移靶任务。
 namespace {
 constexpr double kGravity = 9.81;          // m/s²
-constexpr double kMountElevation = 27.0;  // 仿真实测零位（课程文档写 25°，实测 27° 命中）
+constexpr double kMountElevation = 27.5;  // 仿真实测零位（课程文档写 25°，实测 27° 命中）
 constexpr double kMaxIterations = 5;
 constexpr double kSpeedTolerance = 1e-3;   // 飞行时间收敛阈值，s
 
