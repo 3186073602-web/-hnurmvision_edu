@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
     static bool has_aim_point = false;
     static cv::Point2f aim_px_draw(0.0F, 0.0F);
     static double last_cmd_yaw = -training::kPi * 0.5;
+    static int lost_streak = 0;
     static bool has_aim_px = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
@@ -229,9 +230,9 @@ int main(int argc, char** argv) {
         // 改用“位置抖动 + 速度 + 方位接近标定角”三重条件。
         static std::deque<Eigen::Vector3d> static_pos_hist;
         static_pos_hist.push_back(target->position);
-        while (static_pos_hist.size() > 15) static_pos_hist.pop_front();
+        while (static_pos_hist.size() > 30) static_pos_hist.pop_front();  // 1 秒窗口
         double pos_spread = 1e9;
-        if (static_pos_hist.size() >= 15) {
+        if (static_pos_hist.size() >= 30) {
           Eigen::Vector3d mean = Eigen::Vector3d::Zero();
           for (const auto& q : static_pos_hist) mean += q;
           mean /= static_cast<double>(static_pos_hist.size());
@@ -241,8 +242,8 @@ int main(int argc, char** argv) {
         }
         const double bearing_deg =
             std::atan2(target->position.y(), target->position.x()) * 180.0 / training::kPi;
-        const bool near_calib = std::abs(bearing_deg - devices.config.static_yaw_deg) < 4.0;
-        const bool is_static = (pos_spread < 0.15) && (v_static_smooth < 0.60) && near_calib;
+        const bool near_calib = std::abs(bearing_deg - devices.config.static_yaw_deg) < 8.0;
+        const bool is_static = (pos_spread < 0.20) && (v_static_smooth < 0.80) && near_calib;
         const auto solved = training::lesson05_aiming(aim_target, input->timestamp, input->bullet_speed);
 
         // 小步长 + 死区：每帧最多转 0.5°，小于 0.15° 不动，避免闭环来回摆。
@@ -816,6 +817,15 @@ int main(int argc, char** argv) {
             stable_frames = 0;
           }
         }
+        // 锁存保持：一旦锁存，只要“目标方位”仍接近标定角就继续保持，
+        // 不再用位置抖动判断（否则云台一动就把自己踢出锁存，陷入抖动）。
+        if (latched) {
+          if (!target || std::abs(bearing_deg - devices.config.static_yaw_deg) > 5.0) {
+            latched = false;
+            stable_frames = 0;
+          }
+        }
+
         if (set_flag) {
           // 指令已由 GT_AIM / DIRECT_YAW 等实验模式设置，不能再被伺服装配覆盖。
         } else if (latched && is_static) {
@@ -867,13 +877,28 @@ int main(int argc, char** argv) {
         if (command.control && devices.config.allow_fire && aligned && aligned_v) command.shoot = true;
 
       } else {
-        // 丢失目标：慢速左右扫描，自动找回视野里的靶车。
-        static double search_phase = 0.0;
-        search_phase += 0.015;
+        // 丢失目标：
+        //  - 前 1 秒保持最后指令（短暂丢帧不甩云台，也不停火）；
+        //  - 1~3 秒在最后方位附近 ±26° 扫描；
+        //  - 超过 3 秒说明可能被转到别处，改为绕标定方位 ±45° 扫描，保证能转回来。
+        ++lost_streak;
         command.control = true;
-        command.shoot = false;
-        command.yaw = last_cmd_yaw + 0.45 * std::sin(search_phase);  // 在最后方位附近 ±26° 扫描
-        command.pitch = 27.0 * training::kPi / 180.0;
+        if (lost_streak < 30) {
+          command.yaw = last_cmd_yaw;
+          command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+          command.shoot = devices.config.allow_fire;
+        } else {
+          static double search_phase = 0.0;
+          search_phase += 0.02;
+          const bool far_lost = lost_streak > 90;
+          const double center = far_lost
+              ? devices.config.static_yaw_deg * training::kPi / 180.0
+              : last_cmd_yaw;
+          const double amp = far_lost ? 0.80 : 0.45;   // ±45° / ±26°
+          command.shoot = false;
+          command.yaw = center + amp * std::sin(search_phase);
+          command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+        }
       }
 
       if (std::getenv("CALIB2_LOG") != nullptr && target) {
@@ -896,7 +921,10 @@ int main(int argc, char** argv) {
       }
 
       // 记录最近一次有效指令方位，用于丢失后的搜索中心。
-      if (target && command.control) last_cmd_yaw = command.yaw;
+      if (target) {
+        lost_streak = 0;
+        if (command.control) last_cmd_yaw = command.yaw;
+      }
 
       if (std::getenv("LOSS_LOG") != nullptr) {
         static int ll = 0;
