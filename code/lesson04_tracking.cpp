@@ -40,6 +40,9 @@ constexpr double kMaxAssociationGate = 2.5;
 constexpr double kImageFallbackRadius = 120.0;
 
 Eigen::Vector3d g_last_camera_xyz = Eigen::Vector3d::Zero();
+double g_last_world_yaw = 0.0;      // 测量时刻的装甲板世界方位（rad）
+double g_last_world_yaw_t = 0.0;    // 对应时间（s）
+double g_last_omega = 0.0;          // 目标角速度（rad/s，来自滤波状态）
 
 using FilterState = Eigen::Matrix<double, 9, 1>;
 using FilterCovariance = Eigen::Matrix<double, 9, 9>;
@@ -236,7 +239,8 @@ void correctFilter(TrackingState& state, const Eigen::Vector3d& measurement) {
 void correctFilterImage(TrackingState& state, const cv::Point2f& uv,
                         const Eigen::Quaterniond& imu_q,
                         const CameraCalibration& calibration,
-                        double measured_range = -1.0) {
+                        double measured_range = -1.0,
+                        const Eigen::Vector3d& measured_pos = Eigen::Vector3d::Zero()) {
   const Eigen::Matrix3d Rg = imu_q.toRotationMatrix();
   const Eigen::Matrix3d Rcg = calibration.camera_to_gimbal;
   const Eigen::Vector3d tcg = calibration.camera_to_gimbal_translation;
@@ -256,8 +260,16 @@ void correctFilterImage(TrackingState& state, const cv::Point2f& uv,
   if (std::getenv("IMG_DBG") != nullptr) {
     static int d = 0;
     if (++d % 20 == 0) {
-      std::fprintf(stderr, "[imgres] du=%.1f dv=%.1f pc=(%.2f,%.2f,%.2f)\n",
-                   residual.x(), residual.y(), pc.x(), pc.y(), pc.z());
+      // 用 PnP 原始位置算一次残差，判断偏差来自“滤波状态”还是“坐标系/外参”
+      double du_raw = 0.0, dv_raw = 0.0;
+      const Eigen::Vector3d pg_r = Rg.transpose() * measured_pos;
+      const Eigen::Vector3d pc_r = Rcg.transpose() * (pg_r - tcg);
+      if (pc_r.z() > 0.1) {
+        du_raw = uv.x - (fx * pc_r.x() / pc_r.z() + cx0);
+        dv_raw = uv.y - (fy * pc_r.y() / pc_r.z() + cy0);
+      }
+      std::fprintf(stderr, "[imgres] du_state=%.1f du_raw=%.1f dv_raw=%.1f z=%.2f\n",
+                   residual.x(), du_raw, dv_raw, pc.z());
     }
   }
 
@@ -297,7 +309,10 @@ void correctFilterImage(TrackingState& state, const cv::Point2f& uv,
     const double r_mod = std::max(0.3, p_mod.norm());
     Eigen::Matrix<double, 1, 9> Hr = Eigen::Matrix<double, 1, 9>::Zero();
     Hr.block<1, 3>(0, 0) = (p_mod / r_mod).transpose();
-    const double r_noise = 0.2;
+    static const double r_noise = [] {
+      const char* e = std::getenv("IMG_RNOISE");
+      return e ? std::atof(e) : 0.2;
+    }();
     const double S_r = (Hr * state.filter_covariance * Hr.transpose())(0, 0) +
                        r_noise * r_noise;
     const Eigen::Matrix<double, 9, 1> Kr =
@@ -433,6 +448,10 @@ void updateDebugCenter(TrackingState& state,
 
 }  
 Eigen::Vector3d lastCameraXyz() { return g_last_camera_xyz; }
+
+double lastMeasuredWorldYaw() { return g_last_world_yaw; }
+double lastMeasuredWorldYawTime() { return g_last_world_yaw_t; }
+double lastTargetOmega() { return g_last_omega; }
 
 void setTargetPeriod(double period_sec) {
   if (period_sec > 0.8 && period_sec < 12.0) g_target_period = period_sec;
@@ -628,6 +647,18 @@ std::optional<Target> lesson04_tracking(
   state.last_target_center = armorCenter(*armor);
   state.last_target_center_valid = true;
 
+  // 记录“测量时刻”的世界方位与角速度，供直接角度瞄准使用。
+  {
+    const Eigen::Vector3d pos_map = imu_q * (calibration.camera_to_gimbal * measured +
+                                             calibration.camera_to_gimbal_translation);
+    g_last_world_yaw = std::atan2(pos_map.y(), pos_map.x());
+    g_last_world_yaw_t = std::chrono::duration<double>(
+        timestamp.time_since_epoch()).count();
+    const Eigen::Vector3d pg = imu_q.inverse() * state.velocity;
+    const double r = std::max(0.3, pos_map.norm());
+    g_last_omega = pg.y() / r;  // 云台系横向速度 → 角速度
+  }
+
   // ==== 观测选择：图像残差（IMG_UPD）或 PnP 位置 ====
   static const bool img_upd = std::getenv("IMG_UPD") != nullptr;
   if (img_upd && armor != nullptr) {
@@ -641,7 +672,7 @@ std::optional<Target> lesson04_tracking(
         updateMeasurement(state, measured, timestamp);
       }
       state.last_update_time = timestamp;
-      correctFilterImage(state, armorCenter(*armor), imu_q, calibration, measured.norm());
+      correctFilterImage(state, armorCenter(*armor), imu_q, calibration, measured.norm(), measured);
       syncState(state);
       state.has_measurement = true;
       state.last_measurement = measured;

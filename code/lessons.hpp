@@ -21,4 +21,8 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
 Eigen::Vector3d lastCameraXyz();
 void setTargetPeriod(double period_sec);
 double targetPeriod();
+// 直接角度瞄准用：测量时刻的装甲板世界方位、时间戳、目标角速度。
+double lastMeasuredWorldYaw();
+double lastMeasuredWorldYawTime();
+double lastTargetOmega();
 }  // namespace training

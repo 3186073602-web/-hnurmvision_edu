@@ -253,6 +253,50 @@ int main(int argc, char** argv) {
           }
         }
 
+        // ==== 直接角度瞄准（DIRECT_YAW=1）====
+        // 用“测量时刻的世界方位 + 角速度×延迟”直接给指令，绕开滤波器的位置状态。
+        // 依据：实测 PnP 方位与检测框中心的残差 <0.1 px，测量本身是精确的。
+        static const bool direct_yaw = std::getenv("DIRECT_YAW") != nullptr;
+        if (direct_yaw && target) {
+          const double now_s = std::chrono::duration<double>(
+              training::Clock::now().time_since_epoch()).count();
+          const double dt_meas = std::max(0.0, now_s - training::lastMeasuredWorldYawTime());
+          const double dist_d = std::max(0.3, target->position.norm());
+          const double t_flight = dist_d / std::max(1.0, input->bullet_speed);
+          const double lead_t = dt_meas + t_flight;
+          command.control = true;
+          static const double dir_omega = [] {
+            const char* e = std::getenv("DIR_OMEGA");
+            return e ? std::atof(e) : 1.0;
+          }();
+          static const double dir_trim = [] {
+            const char* e = std::getenv("DIR_TRIM");
+            return e ? std::atof(e) : 0.0;
+          }();
+          command.yaw = training::lastMeasuredWorldYaw() +
+                        dir_omega * training::lastTargetOmega() * lead_t +
+                        dir_trim * training::kPi / 180.0;
+          command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+          command.shoot = devices.config.allow_fire;
+          set_flag = true;
+          if (std::getenv("DIR_DBG") != nullptr) {
+            static int dd = 0;
+            if (++dd % 10 == 0) {
+              const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+              const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
+              double gt_yaw = 0.0;
+              const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
+              if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+                gt_yaw = gyaw + std::atan2(gt->y(), gt->x());
+              }
+              std::fprintf(stderr, "[dir] meas_yaw=%.2f cmd=%.2f gimbal=%.2f gt_world=%.2f\n",
+                           training::lastMeasuredWorldYaw() * 180.0 / training::kPi,
+                           command.yaw * 180.0 / training::kPi,
+                           gyaw * 180.0 / training::kPi, gt_yaw * 180.0 / training::kPi);
+            }
+          }
+        }
+
         // ==== 绝对角瞄准（结构实验）====
         // 直接用“谐波预测方位 + 弹道抬枪角”作为指令，不再走图像伺服积分。
         static const bool abs_aim = std::getenv("ABS_AIM") != nullptr;
