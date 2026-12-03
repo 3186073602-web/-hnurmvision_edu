@@ -502,7 +502,8 @@ int main(int argc, char** argv) {
             // 这段滞后不算在“飞行时间”里，必须单独补，否则永远慢半拍。
             static const double servo_lag = [] {
               const char* env = std::getenv("SERVO_LAG");
-              return env ? std::atof(env) : 0.20;
+              // 实测最优 0.45（4 次均值 32.8%，基线 0.20 为 27.1%）
+              return env ? std::atof(env) : 0.45;
             }();
             const double lead_s = std::clamp(
                 std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
@@ -614,7 +615,32 @@ int main(int argc, char** argv) {
             const double cx_base = cx0 - bore_used;
             double lead_px_use = lead_px;
             if (img_lead) lead_px_use = lead_px_img;
-            const double cx_set = cx_base - lead_px_use;
+            // ==== 像素域周期预测（PX_PERIOD=1）====
+            static const bool px_period = std::getenv("PX_PERIOD") != nullptr;
+            static std::deque<std::pair<double, double>> dev_hist;  // (t, cx-cx0)
+            double lead_px_px = 0.0;
+            if (px_period) {
+              const double t_px = std::chrono::duration<double>(
+                  input->timestamp.time_since_epoch()).count();
+              dev_hist.emplace_back(t_px, cx - cx0);
+              while (!dev_hist.empty() && t_px - dev_hist.front().first > 10.0) dev_hist.pop_front();
+              const double T = std::max(0.5, training::targetPeriod());
+              const double t_q = t_px + lead_s - T;
+              if (!dev_hist.empty() && dev_hist.front().first <= t_q) {
+                for (std::size_t i = 1; i < dev_hist.size(); ++i) {
+                  if (dev_hist[i].first >= t_q) {
+                    const auto& a = dev_hist[i - 1];
+                    const auto& b = dev_hist[i];
+                    const double w = (b.first > a.first)
+                        ? (t_q - a.first) / (b.first - a.first) : 0.0;
+                    const double dev_pred = a.second + w * (b.second - a.second);
+                    lead_px_px = dev_pred - (cx - cx0);   // Δ：未来偏移 - 当前偏移
+                    break;
+                  }
+                }
+              }
+            }
+            const double cx_set = cx_base - lead_px_use - lead_px_px;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
@@ -671,10 +697,14 @@ int main(int argc, char** argv) {
             // 只有在“持续运动”时才允许快速转向；静止靶一律小步长，
             // 否则 PnP 噪声会把云台推得来回动。
             const double err_px = std::abs(cx_set - cx);
+            static const double step_cap = [] {
+              const char* e = std::getenv("SERVO_STEP");
+              return e ? std::atof(e) : 0.021;
+            }();
             double step_limit = kMaxStep;            // 0.5°/帧 = 15°/s
             if (fast_frames >= 8) {
-              if (err_px > 25.0) step_limit = 0.021;       // 1.2°/帧 = 36°/s
-              else if (err_px > 10.0) step_limit = 0.013;  // 0.75°/帧 = 22°/s
+              if (err_px > 25.0) step_limit = step_cap;
+              else if (err_px > 10.0) step_limit = std::min(step_cap, 0.013);
             }
             if (vel_mode) step_limit = std::max(step_limit, 0.025);
             dy = std::clamp(dy, -step_limit, step_limit);
