@@ -309,6 +309,49 @@ int main(int argc, char** argv) {
           }
         }
 
+        // ==== 周期预测瞄准（PERIOD_PRED=1）====
+        // 目标为周期 T 的正弦往复 ⇒ yaw(t+lead) ≈ yaw(t+lead-T)。
+        // 用“上一周期同相位”的实测方位直接作为指令，完全绕开速度估计。
+        static const bool period_pred = std::getenv("PERIOD_PRED") != nullptr;
+        if (period_pred && target) {
+          static std::deque<std::pair<double, double>> yaw_hist;  // (t, world_yaw)
+          const double t_meas = training::lastMeasuredWorldYawTime();
+          const double y_meas = training::lastMeasuredWorldYaw();
+          if (!yaw_hist.empty() && t_meas <= yaw_hist.back().first) {
+            // 同一帧不要重复记录
+          } else {
+            yaw_hist.emplace_back(t_meas, y_meas);
+            while (!yaw_hist.empty() && t_meas - yaw_hist.front().first > 12.0) yaw_hist.pop_front();
+          }
+          const double now_s = std::chrono::duration<double>(
+              training::Clock::now().time_since_epoch()).count();
+          const double period = std::max(0.5, training::targetPeriod());
+          const double dist_p = std::max(0.3, target->position.norm());
+          const double t_flight = dist_p / std::max(1.0, input->bullet_speed);
+          const double lead_t = std::clamp(now_s - t_meas + t_flight, 0.02, 0.6);
+          const double t_query = now_s + lead_t - period;
+          // 在历史里插值
+          bool found = false;
+          double y_pred = 0.0;
+          for (std::size_t i = 1; i < yaw_hist.size(); ++i) {
+            if (yaw_hist[i].first >= t_query) {
+              const auto& a = yaw_hist[i - 1];
+              const auto& b = yaw_hist[i];
+              const double w = (b.first > a.first) ? (t_query - a.first) / (b.first - a.first) : 0.0;
+              y_pred = a.second + w * (b.second - a.second);
+              found = true;
+              break;
+            }
+          }
+          if (found) {
+            command.control = true;
+            command.yaw = y_pred;
+            command.pitch = devices.config.static_pitch_deg * training::kPi / 180.0;
+            command.shoot = devices.config.allow_fire;
+            set_flag = true;
+          }
+        }
+
         // ==== 直接角度瞄准（DIRECT_YAW=1）====
         // 用“测量时刻的世界方位 + 角速度×延迟”直接给指令，绕开滤波器的位置状态。
         // 依据：实测 PnP 方位与检测框中心的残差 <0.1 px，测量本身是精确的。
@@ -553,7 +596,12 @@ int main(int argc, char** argv) {
               }();
               if (img_lead) lead_px_img = std::clamp(img_sign * img_dcx * lead_s, -120.0, 120.0);
             }
-            const double cx_base = cx0 - devices.config.bore_offset_px;
+            static const double bore_px = [] {
+              const char* e = std::getenv("BORE_PX");
+              return e ? std::atof(e) : 1e9;
+            }();
+            const double bore_used = (bore_px > 1e8) ? devices.config.bore_offset_px : bore_px;
+            const double cx_base = cx0 - bore_used;
             double lead_px_use = lead_px;
             if (img_lead) lead_px_use = lead_px_img;
             const double cx_set = cx_base - lead_px_use;
@@ -720,8 +768,28 @@ int main(int argc, char** argv) {
         static int mw = 0;
         const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
         const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
-        const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
-        if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+        std::optional<Eigen::Vector3d> gtm;
+        if (!armors.empty()) {
+          const double fx = devices.config.camera_matrix[0];
+          const double fy = devices.config.camera_matrix[4];
+          const double cx0 = devices.config.camera_matrix[2];
+          const double cy0 = devices.config.camera_matrix[5];
+          const Eigen::Matrix3d Rcg = calibration.camera_to_gimbal;
+          const Eigen::Vector3d tcg = calibration.camera_to_gimbal_translation;
+          const cv::Rect2f r0 = cv::boundingRect(armors.front().corners);
+          const double bu = r0.x + r0.width * 0.5, bv = r0.y + r0.height * 0.5;
+          double best_px = 40.0;
+          for (const auto& g : training::io::allArmorsInGimbal()) {
+            if (g.norm() > 6.0) continue;
+            const Eigen::Vector3d pc = Rcg.transpose() * (g - tcg);
+            if (pc.z() <= 0.1) continue;
+            const double u = fx * pc.x() / pc.z() + cx0;
+            const double v = fy * pc.y() / pc.z() + cy0;
+            const double d = std::hypot(u - bu, v - bv);
+            if (d < best_px) { best_px = d; gtm = g; }
+          }
+        }
+        if (auto gt = gtm; gt) {
           if (++mw % 5 == 0) {
             std::fprintf(stderr, "[meaw] meas=%.2f gimbal=%.2f gt_world=%.2f rel=%.2f\n",
                          training::lastMeasuredWorldYaw() * 180.0 / training::kPi,
@@ -737,8 +805,28 @@ int main(int argc, char** argv) {
         const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
         if (!target) { /* skip */ }
         else {
-        const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
-        if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+        std::optional<Eigen::Vector3d> gtm;
+        if (!armors.empty()) {
+          const double fx = devices.config.camera_matrix[0];
+          const double fy = devices.config.camera_matrix[4];
+          const double cx0 = devices.config.camera_matrix[2];
+          const double cy0 = devices.config.camera_matrix[5];
+          const Eigen::Matrix3d Rcg = calibration.camera_to_gimbal;
+          const Eigen::Vector3d tcg = calibration.camera_to_gimbal_translation;
+          const cv::Rect2f r0 = cv::boundingRect(armors.front().corners);
+          const double bu = r0.x + r0.width * 0.5, bv = r0.y + r0.height * 0.5;
+          double best_px = 40.0;
+          for (const auto& g : training::io::allArmorsInGimbal()) {
+            if (g.norm() > 6.0) continue;
+            const Eigen::Vector3d pc = Rcg.transpose() * (g - tcg);
+            if (pc.z() <= 0.1) continue;
+            const double u = fx * pc.x() / pc.z() + cx0;
+            const double v = fy * pc.y() / pc.z() + cy0;
+            const double d = std::hypot(u - bu, v - bv);
+            if (d < best_px) { best_px = d; gtm = g; }
+          }
+        }
+        if (auto gt = gtm; gt) {
           if (++st % 3 == 0) {
             const double gt_yaw = std::atan2(gt->y(), gt->x());
             const double cmd_yaw_now = command.yaw;
