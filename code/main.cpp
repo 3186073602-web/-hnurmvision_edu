@@ -135,6 +135,7 @@ int main(int argc, char** argv) {
     static Eigen::Vector3d aim_point_draw = Eigen::Vector3d::Zero();
     static bool has_aim_point = false;
     static cv::Point2f aim_px_draw(0.0F, 0.0F);
+    static double last_cmd_yaw = -training::kPi * 0.5;
     static bool has_aim_px = false;
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
@@ -187,7 +188,7 @@ int main(int argc, char** argv) {
         phase += 0.02;
         command.control = true;
         command.shoot = false;
-        command.yaw = -training::kPi * 0.5 + 0.10 * std::sin(phase * 0.9);   // ±6°
+        command.yaw = last_cmd_yaw + 0.10 * std::sin(phase * 0.9);  // 在最后方位附近扫描
         command.pitch = 27.5 * training::kPi / 180.0;
       } else if (devices.config.static_fixed_aim) {
         // 固定角：不算任何东西，直接发配置里的 yaw/pitch（静止靶保底）。
@@ -618,7 +619,7 @@ int main(int argc, char** argv) {
         search_phase += 0.015;
         command.control = true;
         command.shoot = false;
-        command.yaw = -training::kPi * 0.5 + 0.70 * std::sin(search_phase);  // ±40°
+        command.yaw = last_cmd_yaw + 0.45 * std::sin(search_phase);  // 在最后方位附近 ±26° 扫描
         command.pitch = 27.0 * training::kPi / 180.0;
       }
 
@@ -640,6 +641,9 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.x(), input->gimbal_origin.y(),
                      input->gimbal_origin.z());
       }
+
+      // 记录最近一次有效指令方位，用于丢失后的搜索中心。
+      if (target && command.control) last_cmd_yaw = command.yaw;
 
       if (std::getenv("MEAW_LOG") != nullptr && target) {
         static int mw = 0;
