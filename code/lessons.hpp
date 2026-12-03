@@ -19,4 +19,6 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
 Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet_speed);
 // 标定用：最近一次 PnP 的相机系平移。
 Eigen::Vector3d lastCameraXyz();
+void setTargetPeriod(double period_sec);
+double targetPeriod();
 }  // namespace training

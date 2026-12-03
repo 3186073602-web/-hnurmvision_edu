@@ -236,7 +236,45 @@ int main(int argc, char** argv) {
           if (last_dist > 0.5 && std::abs(d - last_dist) / last_dist > 0.15) dist_jump = true;
           last_dist = d;
         }
-        if (solved.control && !dist_jump) {
+        // ==== 绝对角瞄准（结构实验）====
+        // 直接用“谐波预测方位 + 弹道抬枪角”作为指令，不再走图像伺服积分。
+        static const bool abs_aim = std::getenv("ABS_AIM") != nullptr;
+        if (abs_aim && target) {
+          const double lead_abs = std::clamp(
+              std::chrono::duration<double>(training::Clock::now() - input->timestamp).count() +
+              std::max(0.3, target->position.norm()) / std::max(1.0, input->bullet_speed),
+              0.02, 0.6);
+          const double w_abs = 2.0 * training::kPi /
+                               std::max(0.5, training::targetPeriod());
+          const Eigen::Vector3d p_abs = target->position;
+          const Eigen::Vector3d v_abs = target->velocity;
+          const Eigen::Vector3d a_abs = target->acceleration;
+          Eigen::Vector3d pred_abs;
+          if (v_abs.norm() > 0.3) {
+            const Eigen::Vector3d c_abs = p_abs + a_abs / (w_abs * w_abs);
+            pred_abs = c_abs + (p_abs - c_abs) * std::cos(w_abs * lead_abs) +
+                       v_abs * (std::sin(w_abs * lead_abs) / w_abs);
+          } else {
+            pred_abs = p_abs + v_abs * lead_abs + 0.5 * a_abs * lead_abs * lead_abs;
+          }
+          Eigen::Vector3d off = pred_abs - p_abs;
+          if (off.norm() > 0.30) off *= 0.30 / off.norm();
+          pred_abs = p_abs + off;
+          training::Target t_abs = *target;
+          t_abs.position = pred_abs;
+          t_abs.velocity.setZero();
+          t_abs.acceleration.setZero();
+          const auto sol_abs =
+              training::lesson05_aiming(t_abs, input->timestamp, input->bullet_speed);
+          if (sol_abs.control) {
+            command.control = true;
+            command.yaw = sol_abs.yaw + devices.config.aim_yaw_trim_deg * training::kPi / 180.0;
+            command.pitch = sol_abs.pitch;
+            command.shoot = devices.config.allow_fire;
+          } else {
+            command = sol_abs;
+          }
+        } else if (solved.control && !dist_jump) {
           constexpr double kMaxStep = 0.0087;   // 0.5°/帧
           const double kDeadband = 0.0026;  // 0.15°，静止时不因噪声动
           constexpr double kServoGain = 0.15;
@@ -369,8 +407,35 @@ int main(int argc, char** argv) {
             // 移动时仍用图像居中 + 提前量（实测这样命中更高）。
             // 视差偏移：静止必须全量（这是静止命中的关键），
             // 移动时会略微降低命中但不影响可打中，权衡后保留全量。
+            // ==== 图像域提前量（结构级改动）====
+            // 从检测框像素运动推算目标角速度，并扣掉云台自身转动造成的像素流，
+            // 使 yaw 控制完全不依赖 PnP 世界坐标，不受“云台-位置耦合”影响。
+            static const bool img_lead = std::getenv("IMG_LEAD") != nullptr;
+            static double img_prev_cx = 0.0, img_prev_t = 0.0, img_dcx = 0.0;
+            static double img_prev_cmd = 0.0;
+            double lead_px_img = 0.0;
+            {
+              const double t_img = std::chrono::duration<double>(
+                  input->timestamp.time_since_epoch()).count();
+              if (img_lead && img_prev_t > 0.0) {
+                const double dt_i = std::clamp(t_img - img_prev_t, 0.005, 0.1);
+                const double omega_cmd = (cmd_yaw - img_prev_cmd) / dt_i;
+                const double dcx_target = (cx - img_prev_cx) / dt_i - omega_cmd * fx;
+                img_dcx = 0.7 * img_dcx + 0.3 * dcx_target;
+              }
+              img_prev_cx = cx;
+              img_prev_t = t_img;
+              img_prev_cmd = cmd_yaw;
+              static const double img_sign = [] {
+                const char* e = std::getenv("IMG_LEAD_SIGN");
+                return e ? std::atof(e) : 1.0;
+              }();
+              if (img_lead) lead_px_img = std::clamp(img_sign * img_dcx * lead_s, -120.0, 120.0);
+            }
             const double cx_base = cx0 - devices.config.bore_offset_px;
-            const double cx_set = cx_base - lead_px;
+            double lead_px_use = lead_px;
+            if (img_lead) lead_px_use = lead_px_img;
+            const double cx_set = cx_base - lead_px_use;
             aim_px_draw = cv::Point2f(static_cast<float>(cx_set),
                                       static_cast<float>(cy));
             has_aim_px = true;
@@ -477,6 +542,23 @@ int main(int argc, char** argv) {
                      input->gimbal_origin.z());
       }
 
+      if (std::getenv("AIMSTAT_LOG") != nullptr) {
+        static int st = 0;
+        const Eigen::Matrix3d rot = input->imu_q.toRotationMatrix();
+        const double gyaw = std::atan2(rot(1, 0), rot(0, 0));
+        if (!target) { /* skip */ }
+        else {
+        const Eigen::Vector3d hint = input->imu_q.inverse() * target->position;
+        if (auto gt = training::io::nearestArmorInGimbal(hint); gt && gt->norm() < 6.0) {
+          if (++st % 3 == 0) {
+            const double gt_yaw = std::atan2(gt->y(), gt->x());
+            const double cmd_yaw_now = command.yaw;
+            std::fprintf(stderr, "[stat] g=%.4f gt=%.4f cmd=%.4f e_aim=%.4f\n",
+                         gyaw, gt_yaw, cmd_yaw_now, gyaw - gt_yaw);
+          }
+        }
+        }
+      }
       if (std::getenv("CMD_LOG") != nullptr) {
         static int cmd_log = 0;
         if (++cmd_log % 5 == 0) {
